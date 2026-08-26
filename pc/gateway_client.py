@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -15,6 +16,7 @@ except ImportError:
 
 
 JsonObject = dict[str, Any]
+MAX_PENDING_SENDS = 256
 PayloadHandler = Callable[[JsonObject, str], Awaitable[None]]
 StateHandler = Callable[[bool, str], None]
 SequenceHandler = Callable[[int], None]
@@ -144,9 +146,6 @@ class GatewayBridgeClient:
     async def send_payload(self, payload: JsonObject,
                            client_message_id: str = "",
                            target_device_id: str = "") -> None:
-        connection = self.connection
-        if connection is None:
-            raise RuntimeError("公网 Gateway 当前未连接")
         wire_payload = (self.crypto.encrypt(payload, target_device_id)
                         if self.crypto else payload)
         message = {
@@ -159,7 +158,16 @@ class GatewayBridgeClient:
         wire = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
         if client_message_id:
             self.pending_sends[client_message_id] = wire
+            while len(self.pending_sends) > MAX_PENDING_SENDS:
+                self.pending_sends.pop(next(iter(self.pending_sends)))
             self._ensure_retry_task()
+        connection = self.connection
+        if connection is None:
+            if client_message_id:
+                # Keep retryable pushes in memory until run() reconnects and
+                # _resend_pending() obtains Gateway acceptance.
+                return
+            raise RuntimeError("公网 Gateway 当前未连接")
         await self._send_wire(connection, wire)
 
     async def send_control(self, message: JsonObject) -> None:
@@ -280,5 +288,11 @@ class GatewayRelayConnection:
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise RuntimeError("Bridge response must be a JSON object")
+        # Every bridge -> phone relay needs its own transport identifier.  The
+        # public Gateway only deduplicates and acknowledges messages that have
+        # a clientMessageId; proactive Codex deltas/events normally do not have
+        # an application-level id.  A target-specific generated id therefore
+        # makes those pushes retryable without changing the phone protocol.
+        relay_message_id = f"bridge-{uuid.uuid4().hex}"
         await self.client.send_payload(
-            payload, str(payload.get("id", "")), self.target_device_id)
+            payload, relay_message_id, self.target_device_id)

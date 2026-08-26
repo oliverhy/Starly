@@ -83,6 +83,27 @@ class BridgeProtocolTests(unittest.TestCase):
         safe = BridgeServer._safe_log_value(payload)
         self.assertEqual(safe["goal"]["objective"], "[已隐藏]")
 
+    def test_wire_log_hides_task_summary_and_conversation_content(self) -> None:
+        safe = BridgeServer._safe_log_value({
+            "type": "codex_thread",
+            "thread": {
+                "title": "敏感任务标题",
+                "preview": "敏感任务正文",
+                "cwd": r"C:\private\project",
+                "messages": [{"role": "assistant", "text": "敏感回复"}],
+                "activities": [{"title": "执行本地操作", "text": "输出"}],
+                "status": "active",
+            },
+        })
+
+        thread = safe["thread"]
+        self.assertEqual(thread["title"], "[已隐藏]")
+        self.assertEqual(thread["preview"], "[已隐藏]")
+        self.assertEqual(thread["cwd"], "[已隐藏]")
+        self.assertEqual(thread["messages"], "[已隐藏]")
+        self.assertEqual(thread["activities"], "[已隐藏]")
+        self.assertEqual(thread["status"], "active")
+
     def test_open_log_location_opens_bridge_config_directory(self) -> None:
         app = BridgeApp.__new__(BridgeApp)
         app.root = object()
@@ -94,6 +115,20 @@ class BridgeProtocolTests(unittest.TestCase):
 
             self.assertTrue(log_dir.is_dir())
             startfile.assert_called_once_with(str(log_dir))
+
+    def test_oversized_legacy_log_is_removed_instead_of_archived(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_path = Path(temp_dir) / "bridge.log"
+            backup_path = Path(f"{log_path}.1")
+            log_path.write_bytes(b"x" * 129)
+            backup_path.write_bytes(b"old")
+            with mock.patch("pc.starly_bridge.LOG_PATH", log_path), \
+                    mock.patch("pc.starly_bridge.MAX_LOG_BYTES", 32), \
+                    mock.patch("pc.starly_bridge.MAX_LOG_BACKUPS", 2):
+                BridgeApp._rotate_log_if_needed(0)
+
+            self.assertFalse(log_path.exists())
+            self.assertFalse(backup_path.exists())
 
     def test_paired_device_summary_includes_gateway_online_and_offline_phones(self) -> None:
         summary = format_paired_devices({"192.168.2.71:37287"}, {
@@ -1060,6 +1095,60 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(deltas[1]["status"], "idle")
         self.assertEqual(events, ["turn/started", "turn/completed"])
 
+    def test_rollout_change_retries_a_transient_file_read(self) -> None:
+        server = BridgeServer.__new__(BridgeServer)
+        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        broadcasts: list[dict[str, object]] = []
+
+        class FakeCodex:
+            thread_metadata: dict[str, dict[str, object]] = {}
+            thread_status: dict[str, str] = {}
+
+        async def fake_broadcast(message: dict[str, object]) -> None:
+            broadcasts.append(message)
+
+        async def fake_sleep(_seconds: float) -> None:
+            return None
+
+        detail = {
+            "id": thread_id, "title": "任务", "preview": "", "cwd": "",
+            "status": "active", "updatedAt": 1, "archived": False,
+            "messages": [], "activities": [], "activeTurnId": "turn-1",
+            "rolloutEvent": "task_started",
+        }
+        server.codex = FakeCodex()
+        server.rollout_debounce = {}
+        server.rollout_publish_locks = {}
+        server.rollout_states = {}
+        server.pending_desktop_open = set()
+        server.event_queue = queue.Queue()
+        server._broadcast = fake_broadcast
+        server._schedule_codex_refresh = self._noop_async
+
+        with mock.patch("pc.starly_bridge.read_rollout_thread_detail",
+                        side_effect=[OSError("temporarily locked"), detail]) as read_detail, \
+                mock.patch("pc.starly_bridge.asyncio.sleep", new=fake_sleep):
+            asyncio.run(server._publish_rollout_change(thread_id))
+
+        self.assertEqual(read_detail.call_count, 2)
+        self.assertTrue(any(item.get("type") == "codex_thread" for item in broadcasts))
+        self.assertTrue(any(item.get("event") == "turn/started" for item in broadcasts))
+
+    def test_offline_gateway_phone_connection_is_removed_from_broadcasts(self) -> None:
+        server = BridgeServer.__new__(BridgeServer)
+        connection = object()
+        server.connections = {connection}
+        server.gateway_connections = {"phone-1": connection}
+        server.event_queue = queue.Queue()
+
+        asyncio.run(server._handle_gateway_control({
+            "type": "gateway_presence", "role": "phone",
+            "deviceId": "phone-1", "online": False,
+        }))
+
+        self.assertEqual(server.gateway_connections, {})
+        self.assertEqual(server.connections, set())
+
     def test_desktop_thread_opens_only_after_turn_completed(self) -> None:
         server = BridgeServer.__new__(BridgeServer)
         server.pending_desktop_open = {"thread-1"}
@@ -1338,14 +1427,15 @@ class BridgeProtocolTests(unittest.TestCase):
 
         async def exercise() -> None:
             await asyncio.gather(
-                server._send_codex_snapshot(object(), False),
-                server._send_codex_snapshot(object(), False),
+                server._send_codex_snapshot(object(), False, "snapshot-1"),
+                server._send_codex_snapshot(object(), False, "snapshot-2"),
             )
 
         asyncio.run(exercise())
 
         self.assertEqual(server.codex.calls, 1)
         self.assertEqual(len(snapshots), 2)
+        self.assertEqual({item["id"] for item in snapshots}, {"snapshot-1", "snapshot-2"})
 
     def test_failed_turn_is_announced_as_failed_phone_event(self) -> None:
         server = BridgeServer.__new__(BridgeServer)

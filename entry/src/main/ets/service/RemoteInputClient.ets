@@ -318,7 +318,7 @@ class RemoteInputClient {
     this.codexSnapshotIncludesArchived = includeArchived;
     const message = new CodexWireMessage();
     message.type = 'codex_snapshot_request';
-    message.id = `${Date.now()}`;
+    message.id = this.createRequestId();
     message.includeArchived = includeArchived;
     const sent = await this.enqueueCodexRequest(message);
     if (!sent) {
@@ -329,7 +329,10 @@ class RemoteInputClient {
       this.codexSnapshotTimeoutTimer = -1;
       this.codexSnapshotInFlight = false;
       this.codexSnapshotIncludesArchived = false;
-    }, 12000);
+    // A cold PC App Server can spend up to two 15-second attempts rebuilding
+    // its catalog.  Do not release the in-flight guard early and start a
+    // second snapshot behind the first one.
+    }, 35000);
     return true;
   }
 

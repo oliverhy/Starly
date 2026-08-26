@@ -70,6 +70,42 @@ class GatewayBridgeClientTests(unittest.TestCase):
         self.assertEqual(controls[0]["type"], "gateway_presence")
         self.assertEqual(controls[0]["deviceId"], "phone-1")
 
+    def test_relay_assigns_unique_retryable_transport_ids(self) -> None:
+        sends: list[tuple[dict[str, object], str, str]] = []
+
+        class FakeClient:
+            async def send_payload(self, payload: dict[str, object],
+                                   client_message_id: str = "",
+                                   target_device_id: str = "") -> None:
+                sends.append((payload, client_message_id, target_device_id))
+
+        async def exercise() -> None:
+            client = FakeClient()
+            await GatewayRelayConnection(client, "phone-1").send(  # type: ignore[arg-type]
+                json.dumps({"type": "codex_event", "event": "turn/started"}))
+            await GatewayRelayConnection(client, "phone-2").send(  # type: ignore[arg-type]
+                json.dumps({"type": "codex_event", "event": "turn/started"}))
+
+        asyncio.run(exercise())
+
+        self.assertEqual([item[2] for item in sends], ["phone-1", "phone-2"])
+        self.assertTrue(all(item[1].startswith("bridge-") for item in sends))
+        self.assertNotEqual(sends[0][1], sends[1][1])
+
+    def test_retryable_bridge_push_is_queued_while_gateway_is_offline(self) -> None:
+        async def handle(_payload: dict[str, object], _source: str) -> None:
+            return None
+
+        client = GatewayBridgeClient(
+            "ws://127.0.0.1/ws", PAIRING_ID, "pc-1", TOKEN,
+            handle, lambda _connected, _message: None)
+
+        asyncio.run(client.send_payload(
+            {"type": "codex_event", "event": "turn/completed"},
+            "bridge-offline-message", "phone-1"))
+
+        self.assertIn("bridge-offline-message", client.pending_sends)
+
     async def _round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = GatewayStore(Path(directory) / "gateway.sqlite3")

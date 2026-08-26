@@ -67,6 +67,10 @@ MAX_IMAGE_BYTES = 6 * 1024 * 1024
 MAX_PHONE_DETAIL_MESSAGES = 15
 MAX_PHONE_ACTIVITIES = 30
 MAX_WIRE_MESSAGE_SIZE = 16 * 1024 * 1024
+MAX_LOG_BYTES = 8 * 1024 * 1024
+MAX_LOG_BACKUPS = 2
+LOG_TAIL_READ_BYTES = 256 * 1024
+ROLLOUT_READ_RETRY_DELAYS = (0.12, 0.3, 0.75, 1.5, 3.0)
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
 CONFIG_PATH = CONFIG_DIR / "config.json"
 LOG_PATH = CONFIG_DIR / "bridge.log"
@@ -592,7 +596,8 @@ class BridgeConfig:
                  gateway_private_key: str = "", gateway_public_key: str = "",
                  gateway_session_token: str = "", gateway_token: str = "",
                  gateway_device_credential: str = "",
-                 gateway_device_id: str = "") -> None:
+                 gateway_device_id: str = "",
+                 autostart_enabled: bool = True) -> None:
         self.port = port
         self.token = token or secrets.token_urlsafe(32)
         self.pairing_code = pairing_code if self._is_valid_pairing_code(pairing_code) else self.new_pairing_code()
@@ -610,6 +615,7 @@ class BridgeConfig:
         self.gateway_device_credential = gateway_device_credential
         self.gateway_device_id = (gateway_device_id.strip() or
                                   f"bridge-{secrets.token_hex(12)}")
+        self.autostart_enabled = bool(autostart_enabled)
 
     @property
     def gateway_enabled(self) -> bool:
@@ -672,6 +678,7 @@ class BridgeConfig:
             gateway_device_credential = (unprotect_secret(protected_device_credential)
                                          if protected_device_credential else "")
             gateway_device_id = str(data.get("gateway_device_id", "")).strip()
+            autostart_enabled = bool(data.get("autostart_enabled", True))
             # Existing installations were registered under the hostname. Keep
             # that identity when migrating an already-issued device credential.
             if not gateway_device_id and gateway_device_credential:
@@ -683,9 +690,11 @@ class BridgeConfig:
                          gateway_pairing_id, gateway_last_seq,
                          gateway_send_counter, gateway_received_counters,
                          gateway_private_key, gateway_public_key, gateway_session_token,
-                         gateway_token, gateway_device_credential, gateway_device_id)
+                         gateway_token, gateway_device_credential, gateway_device_id,
+                         autostart_enabled)
             if (pairing_code != config.pairing_code or needs_secret_migration or
-                    needs_identity_migration or needs_device_id_migration):
+                    needs_identity_migration or needs_device_id_migration or
+                    "autostart_enabled" not in data):
                 config.save()
             return config
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
@@ -715,6 +724,7 @@ class BridgeConfig:
                 "gateway_device_credential_protected": (
                     protect_secret(self.gateway_device_credential)
                     if self.gateway_device_credential else ""),
+                "autostart_enabled": self.autostart_enabled,
             }, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
@@ -1087,6 +1097,9 @@ class BridgeServer:
         self.codex_poll_tasks: dict[str, asyncio.Task[None]] = {}
         self.rollout_observer: object | None = None
         self.rollout_debounce: dict[str, asyncio.TimerHandle] = {}
+        self.rollout_publish_locks: dict[str, asyncio.Lock] = {}
+        self.rollout_poll_task: asyncio.Task[None] | None = None
+        self.rollout_poll_mtimes: dict[str, tuple[str, int]] = {}
         self.rollout_states: dict[str, dict[str, object]] = {}
         self.discovery_transport: asyncio.DatagramTransport | None = None
         self.gateway_client: GatewayBridgeClient | None = None
@@ -1122,6 +1135,8 @@ class BridgeServer:
         self.codex = CodexAppServerClient(self._handle_codex_event)
         self._start_codex_queue_workers()
         self._start_rollout_observer()
+        self.rollout_poll_mtimes = await asyncio.to_thread(self._scan_rollout_mtimes)
+        self.rollout_poll_task = asyncio.create_task(self._poll_rollout_changes())
         if self.config.gateway_enabled:
             gateway_crypto = GatewayCrypto(
                 self.config.gateway_token,
@@ -1180,6 +1195,10 @@ class BridgeServer:
             await asyncio.gather(*self.codex_queue_tasks.values(), return_exceptions=True)
             self.codex_queue_tasks.clear()
             self._stop_rollout_observer()
+            if self.rollout_poll_task:
+                self.rollout_poll_task.cancel()
+                await asyncio.gather(self.rollout_poll_task, return_exceptions=True)
+                self.rollout_poll_task = None
             for handle in self.rollout_debounce.values():
                 handle.cancel()
             self.rollout_debounce.clear()
@@ -1228,6 +1247,48 @@ class BridgeServer:
         except Exception:
             pass
 
+    @staticmethod
+    def _scan_rollout_mtimes() -> dict[str, tuple[str, int]]:
+        codex_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+        result: dict[str, tuple[str, int]] = {}
+        for folder_name in ("sessions", "archived_sessions"):
+            folder = codex_home / folder_name
+            if not folder.is_dir():
+                continue
+            try:
+                paths = folder.rglob("*.jsonl")
+                for path in paths:
+                    match = ROLLOUT_THREAD_PATTERN.search(path.name)
+                    if match is None:
+                        continue
+                    try:
+                        result[str(path)] = (match.group(1), path.stat().st_mtime_ns)
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+        return result
+
+    async def _poll_rollout_changes(self) -> None:
+        """Safety net for missed watchdog events and unavailable observers."""
+        while self.stop_event is not None and not self.stop_event.is_set():
+            try:
+                await asyncio.sleep(3.0 if self.rollout_observer is None else 10.0)
+                current = await asyncio.to_thread(self._scan_rollout_mtimes)
+                previous = self.rollout_poll_mtimes
+                self.rollout_poll_mtimes = current
+                changed_threads = {
+                    thread_id for path, (thread_id, modified_at) in current.items()
+                    if path not in previous or modified_at > previous[path][1]
+                }
+                for thread_id in changed_threads:
+                    await self._publish_rollout_change(thread_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self.event_queue.put(("error", f"Codex 任务轮询异常：{error}"))
+                await asyncio.sleep(3.0)
+
     def _handle_rollout_path_change(self, path_value: str) -> None:
         match = ROLLOUT_THREAD_PATTERN.search(Path(path_value).name)
         loop = self.loop
@@ -1248,14 +1309,34 @@ class BridgeServer:
         self.rollout_debounce.pop(thread_id, None)
         if self.codex is None:
             return
-        try:
-            detail = await asyncio.to_thread(
-                read_rollout_thread_detail, thread_id,
-                self.codex.thread_metadata.get(thread_id))
-        except (OSError, UnicodeError):
-            return
-        if detail is None:
-            return
+        locks = getattr(self, "rollout_publish_locks", None)
+        if locks is None:
+            locks = {}
+            self.rollout_publish_locks = locks
+        lock = locks.setdefault(thread_id, asyncio.Lock())
+        async with lock:
+            detail: dict[str, object] | None = None
+            last_error: Exception | None = None
+            for attempt in range(len(ROLLOUT_READ_RETRY_DELAYS) + 1):
+                try:
+                    detail = await asyncio.to_thread(
+                        read_rollout_thread_detail, thread_id,
+                        self.codex.thread_metadata.get(thread_id))
+                    if detail is not None:
+                        break
+                except (OSError, UnicodeError) as error:
+                    last_error = error
+                if attempt < len(ROLLOUT_READ_RETRY_DELAYS):
+                    await asyncio.sleep(ROLLOUT_READ_RETRY_DELAYS[attempt])
+            if detail is None:
+                error_text = str(last_error or "会话文件尚未写入完整").strip()
+                self.event_queue.put((
+                    "error", f"Codex 任务 {thread_id[:8]} 实时读取重试失败：{error_text}"))
+                return
+            await self._publish_rollout_detail(thread_id, detail)
+
+    async def _publish_rollout_detail(
+            self, thread_id: str, detail: dict[str, object]) -> None:
         previous = self.rollout_states.get(thread_id, {})
         previous_messages = previous.get("messages")
         known_messages = previous_messages if isinstance(previous_messages, dict) else {}
@@ -1281,6 +1362,11 @@ class BridgeServer:
         updated_at = int(detail.get("updatedAt", 0) or 0)
         previous_event = str(previous.get("rolloutEvent", ""))
         previous_status = str(previous.get("status", ""))
+        if (previous and not changed_messages and not changed_activities and
+                status == previous_status and rollout_event == previous_event and
+                active_turn_id == str(previous.get("activeTurnId", "")) and
+                updated_at <= int(previous.get("updatedAt", 0) or 0)):
+            return
         self.rollout_states[thread_id] = {
             "messages": current_messages,
             "activities": current_activities,
@@ -1377,9 +1463,21 @@ class BridgeServer:
             self.event_queue.put((message_type, json.dumps(
                 message, ensure_ascii=False, separators=(",", ":"))))
         elif message_type == "gateway_peer_snapshot":
+            online_ids = {str(value) for value in message.get("peerDevices", [])
+                          if str(value)} if isinstance(
+                              message.get("peerDevices"), list) else set()
+            for device_id in list(self.gateway_connections):
+                if device_id not in online_ids:
+                    stale_connection = self.gateway_connections.pop(device_id)
+                    self.connections.discard(stale_connection)
             self.event_queue.put(("gateway_phone_snapshot", json.dumps(
                 message, ensure_ascii=False, separators=(",", ":"))))
         elif message_type == "gateway_presence" and message.get("role") == "phone":
+            device_id = str(message.get("deviceId", "")).strip()
+            if device_id and not bool(message.get("online", False)):
+                stale_connection = self.gateway_connections.pop(device_id, None)
+                if stale_connection is not None:
+                    self.connections.discard(stale_connection)
             self.event_queue.put(("gateway_phone_presence", json.dumps(
                 message, ensure_ascii=False, separators=(",", ":"))))
 
@@ -1474,7 +1572,7 @@ class BridgeServer:
             ok, result = True, "pong"
         elif message_type == "codex_snapshot_request":
             await self._send_codex_snapshot(
-                connection, bool(message.get("includeArchived", False)))
+                connection, bool(message.get("includeArchived", False)), message_id)
             return
         elif message_type == "codex_queue_snapshot_request":
             await self._send_codex_queue_snapshot(connection, message_id)
@@ -1702,7 +1800,8 @@ class BridgeServer:
             await self._send_error(connection, f"加入 Codex 队列失败：{error}", message_id)
 
     async def _send_codex_snapshot(self, connection: websockets.ServerConnection,
-                                   include_archived: bool = False) -> None:
+                                   include_archived: bool = False,
+                                   message_id: str = "") -> None:
         assert self.codex is not None
         if self.codex_snapshot_lock is None:
             self.codex_snapshot_lock = asyncio.Lock()
@@ -1714,7 +1813,8 @@ class BridgeServer:
             else:
                 snapshot = await self.codex.snapshot(include_archived)
                 self.codex_snapshot_cache[include_archived] = (time.monotonic(), snapshot)
-        await self._send_json(connection, {"type": "codex_snapshot", **snapshot})
+        await self._send_json(connection, {
+            "type": "codex_snapshot", "id": message_id, **snapshot})
 
     async def _send_codex_thread(self, connection: websockets.ServerConnection,
                                  thread_id: str, message_id: str = "",
@@ -2433,8 +2533,12 @@ class BridgeServer:
             try:
                 self._log_wire("电脑→手机", connection, message)
                 await asyncio.wait_for(connection.send(raw), timeout=2)
-            except (websockets.ConnectionClosed, asyncio.TimeoutError, OSError):
-                self.connections.discard(connection)
+            except (websockets.ConnectionClosed, asyncio.TimeoutError, OSError, RuntimeError):
+                # GatewayRelayConnection is a logical per-phone route and can
+                # survive the underlying public socket reconnect.  Real LAN
+                # sockets, however, must be removed once their send fails.
+                if not isinstance(connection, GatewayRelayConnection):
+                    self.connections.discard(connection)
         await asyncio.gather(*(send_one(connection) for connection in list(connections)))
 
     async def _send_json(self, connection: websockets.ServerConnection,
@@ -2470,7 +2574,9 @@ class BridgeServer:
         key_lower = key.lower()
         if key_lower in ("token", "authorization", "pairingtoken",
                           "devicecredential", "secret", "sessiontoken",
-                          "text", "imagedata", "objective"):
+                          "text", "imagedata", "objective", "preview",
+                          "messages", "activities", "images", "content",
+                          "command", "cwd", "path", "title", "name"):
             return "[已隐藏]"
         if isinstance(value, dict):
             return {str(item_key): cls._safe_log_value(item_value, str(item_key))
@@ -2556,6 +2662,7 @@ class BridgeApp:
             self.config.save()
         self.events: queue.Queue[tuple[str, str]] = queue.Queue()
         self.server = BridgeServer(self.config, self.events)
+        self.last_server_health_check = 0.0
         self.root = tk.Tk()
         self.root.title(APP_TITLE)
         self.root.geometry("540x860")
@@ -2580,6 +2687,7 @@ class BridgeApp:
         self.gateway_settings_window: tk.Toplevel | None = None
         self.tray: pystray.Icon | None = None
         self._build_ui()
+        self._apply_autostart_preference()
         self._refresh_pairing_view()
         self.server.start()
         self._start_tray()
@@ -2668,7 +2776,7 @@ class BridgeApp:
         log_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
         log_header = ttk.Frame(log_frame)
         log_header.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(log_header, text="显示精简收发摘要，完整日志仍保存到本机").pack(side=tk.LEFT)
+        ttk.Label(log_header, text="显示精简收发摘要，任务正文不会写入磁盘").pack(side=tk.LEFT)
         self.log_toggle_button = ttk.Button(log_header, text="收起日志", command=self.toggle_log)
         self.log_toggle_button.pack(side=tk.RIGHT)
         ttk.Button(log_header, text="打开日志位置", command=self.open_log_location).pack(
@@ -2979,7 +3087,20 @@ class BridgeApp:
                     winsound.MessageBeep(winsound.MB_OK)
                 except OSError:
                     pass
+        self._ensure_server_health()
         self.root.after(120, self._poll_events)
+
+    def _ensure_server_health(self) -> None:
+        now = time.monotonic()
+        if now - self.last_server_health_check < 5.0:
+            return
+        self.last_server_health_check = now
+        thread = self.server.thread
+        if thread is not None and thread.is_alive():
+            return
+        self._append_log("检测到桥接服务已停止，正在自动恢复")
+        self.server = BridgeServer(self.config, self.events)
+        self.server.start()
 
     def _show_public_pairing(self, pairing: dict[str, object]) -> None:
         gateway_url = self.config.gateway_url.split("?", 1)[0] + "?pair=1"
@@ -3092,15 +3213,49 @@ class BridgeApp:
         file_line = timestamp + (file_message if file_message is not None else message)
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            self._rotate_log_if_needed(len(file_line.encode("utf-8")) + 1)
             with LOG_PATH.open("a", encoding="utf-8") as handle:
                 handle.write(file_line + "\n")
         except OSError:
             # The live UI line remains available even if the disk log cannot be written.
             pass
 
+    @staticmethod
+    def _rotate_log_if_needed(incoming_bytes: int) -> None:
+        try:
+            if not LOG_PATH.exists():
+                return
+            current_size = LOG_PATH.stat().st_size
+            if current_size + incoming_bytes <= MAX_LOG_BYTES:
+                return
+            # Very old builds wrote full task bodies and could grow without a
+            # bound.  Do not preserve an oversized legacy file as a backup.
+            if current_size > MAX_LOG_BYTES * 4:
+                LOG_PATH.unlink()
+                for index in range(1, MAX_LOG_BACKUPS + 1):
+                    backup = Path(f"{LOG_PATH}.{index}")
+                    if backup.exists():
+                        backup.unlink()
+                return
+            for index in range(MAX_LOG_BACKUPS, 0, -1):
+                destination = Path(f"{LOG_PATH}.{index}")
+                source = LOG_PATH if index == 1 else Path(f"{LOG_PATH}.{index - 1}")
+                if destination.exists():
+                    destination.unlink()
+                if source.exists():
+                    source.replace(destination)
+        except OSError:
+            # Logging must never stop the bridge from relaying task events.
+            pass
+
     def _load_existing_log(self) -> None:
         try:
-            lines = LOG_PATH.read_text(encoding="utf-8").splitlines()[-300:]
+            self._rotate_log_if_needed(0)
+            with LOG_PATH.open("rb") as handle:
+                size = handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, size - LOG_TAIL_READ_BYTES), os.SEEK_SET)
+                raw = handle.read()
+            lines = raw.decode("utf-8", errors="replace").splitlines()[-300:]
         except (OSError, UnicodeError):
             return
         if not lines:
@@ -3144,18 +3299,42 @@ class BridgeApp:
             return f'"{executable}" --background'
         return f'"{executable}" "{Path(__file__).resolve()}" --background'
 
+    def _write_autostart(self, enabled: bool) -> None:
+        with winreg.CreateKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+            if enabled:
+                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ,
+                                  self._autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, APP_NAME)
+                except FileNotFoundError:
+                    pass
+
+    def _apply_autostart_preference(self) -> None:
+        try:
+            self._write_autostart(self.config.autostart_enabled)
+        except OSError as error:
+            self.events.put(("error", f"开机启动设置失败：{error}"))
+
     def enable_autostart(self) -> None:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, self._autostart_command())
-        self.status_var.set("已设置开机启动")
+        try:
+            self._write_autostart(True)
+            self.config.autostart_enabled = True
+            self.config.save()
+            self.status_var.set("已设置开机启动")
+        except OSError as error:
+            self.status_var.set(f"设置开机启动失败：{error}")
 
     def disable_autostart(self) -> None:
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE) as key:
-                winreg.DeleteValue(key, APP_NAME)
+            self._write_autostart(False)
+            self.config.autostart_enabled = False
+            self.config.save()
             self.status_var.set("已取消开机启动")
-        except FileNotFoundError:
-            self.status_var.set("当前未设置开机启动")
+        except OSError as error:
+            self.status_var.set(f"取消开机启动失败：{error}")
 
     def _start_tray(self) -> None:
         menu = pystray.Menu(
