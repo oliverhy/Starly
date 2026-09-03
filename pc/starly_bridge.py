@@ -1095,6 +1095,9 @@ class BridgeServer:
         self.codex_snapshot_cache: dict[bool, tuple[float, dict[str, object]]] = {}
         self.pending_desktop_open: set[str] = set()
         self.codex_poll_tasks: dict[str, asyncio.Task[None]] = {}
+        self.codex_native_debounce: dict[str, asyncio.TimerHandle] = {}
+        self.codex_native_push_locks: dict[str, asyncio.Lock] = {}
+        self.codex_native_terminal_turns: dict[str, str] = {}
         self.rollout_observer: object | None = None
         self.rollout_debounce: dict[str, asyncio.TimerHandle] = {}
         self.rollout_publish_locks: dict[str, asyncio.Lock] = {}
@@ -1202,6 +1205,9 @@ class BridgeServer:
             for handle in self.rollout_debounce.values():
                 handle.cancel()
             self.rollout_debounce.clear()
+            for handle in self.codex_native_debounce.values():
+                handle.cancel()
+            self.codex_native_debounce.clear()
             if self.gateway_client:
                 await self.gateway_client.stop()
             if self.gateway_task:
@@ -1359,6 +1365,15 @@ class BridgeServer:
         status = str(detail.get("status", "idle"))
         rollout_event = str(detail.get("rolloutEvent", ""))
         active_turn_id = str(detail.get("activeTurnId", ""))
+        # App Server completion is authoritative for Bridge-owned turns. The
+        # file watcher can observe task_started just before task_complete is
+        # flushed; never regress that same completed turn back to active.
+        terminal_turn_id = getattr(
+            self, "codex_native_terminal_turns", {}).get(thread_id, "")
+        if status == "active" and terminal_turn_id and active_turn_id == terminal_turn_id:
+            status = "idle"
+            active_turn_id = ""
+            rollout_event = "task_complete"
         updated_at = int(detail.get("updatedAt", 0) or 0)
         previous_event = str(previous.get("rolloutEvent", ""))
         previous_status = str(previous.get("status", ""))
@@ -1376,6 +1391,9 @@ class BridgeServer:
             "updatedAt": updated_at,
         }
         self.codex.thread_status[thread_id] = status
+        snapshot_cache = getattr(self, "codex_snapshot_cache", None)
+        if isinstance(snapshot_cache, dict):
+            snapshot_cache.clear()
         metadata = self.codex.thread_metadata.setdefault(thread_id, {})
         metadata.update({
             "id": thread_id,
@@ -1425,12 +1443,14 @@ class BridgeServer:
             gateway_connection = GatewayRelayConnection(
                 self.gateway_client, source_device_id)
             self.gateway_connections[source_device_id] = gateway_connection
-            self.connections.add(gateway_connection)
             await self._send_codex_queue_snapshot(gateway_connection)
         await self._handle_message(
             gateway_connection,
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
         )
+        # The first targeted response is complete before this phone begins
+        # receiving unrelated realtime broadcasts.
+        self.connections.add(gateway_connection)
 
     def _handle_gateway_state(self, connected: bool, message: str) -> None:
         self.event_queue.put(("gateway_connected" if connected else "gateway_disconnected", message))
@@ -1516,7 +1536,6 @@ class BridgeServer:
         lan_device_id = (supplied_device_id if re.fullmatch(
             r"phone-[A-Za-z0-9._-]{8,120}", supplied_device_id) else peer_label)
         self.event_queue.put(("client_connected", lan_device_id))
-        self.connections.add(connection)
         await self._send_json(connection, {
             "type": "hello",
             "computer": socket.gethostname(),
@@ -1524,6 +1543,8 @@ class BridgeServer:
         })
         await self._send_codex_snapshot(connection)
         await self._send_codex_queue_snapshot(connection)
+        # Prevent rollout/native deltas from overtaking the initial snapshot.
+        self.connections.add(connection)
         last_action = 0.0
         try:
             async for raw in connection:
@@ -1675,7 +1696,7 @@ class BridgeServer:
                         "工作区未授权；请先在 Codex 中打开，或加入 STARLY_WORKSPACE_ROOTS")
                 created = await self.codex.create_thread(
                     str(resolved_cwd), text, model, effort, permission_mode, service_tier,
-                    image_data_url)
+                    image_data_url, message_id)
                 await self._send_json(connection, {
                     "type": "codex_created", "id": message_id, **created,
                     "operation": "codex_create",
@@ -2027,7 +2048,8 @@ class BridgeServer:
                     await self.codex.send_message(
                         item.thread_id, item.text, item.model, item.effort,
                         item.permission_mode, item.image_data, item.service_tier,
-                        allow_steer=False)
+                        allow_steer=False,
+                        client_user_message_id=item.queue_id)
                 except Exception as error:
                     if self._is_queue_active_conflict(error):
                         await self._wait_codex_queue_worker(item.thread_id)
@@ -2366,12 +2388,13 @@ class BridgeServer:
 
     @staticmethod
     def _message_signature(message: dict[str, object]) -> str:
+        # Timestamp and turn metadata can differ between App Server and rollout
+        # views of the same Codex item. Content changes are the only reason to
+        # resend an already-known item to the phone.
         return json.dumps({
             "id": str(message.get("id", "")),
             "role": str(message.get("role", "")),
             "text": str(message.get("text", "")),
-            "timestamp": int(message.get("timestamp", 0) or 0),
-            "turnId": str(message.get("turnId", "")),
             "images": message.get("images") if isinstance(message.get("images"), list) else [],
         }, ensure_ascii=False, sort_keys=True)
 
@@ -2459,6 +2482,21 @@ class BridgeServer:
                 "approval": normalize_approval(method, params),
             })
             return
+        thread_id = str(params.get("threadId", ""))
+        if method == "turn/completed" and thread_id:
+            turn = params.get("turn")
+            turn_id = str(turn.get("id", "")) if isinstance(turn, dict) else ""
+            if turn_id:
+                terminal_turns = getattr(self, "codex_native_terminal_turns", None)
+                if terminal_turns is None:
+                    terminal_turns = {}
+                    self.codex_native_terminal_turns = terminal_turns
+                terminal_turns[thread_id] = turn_id
+        if thread_id and (method.startswith("item/") or method in (
+                "turn/started", "turn/completed", "turn/diff/updated",
+                "turn/plan/updated", "thread/status/changed", "thread/name/updated")):
+            self._schedule_native_thread_push(
+                thread_id, immediate=method == "turn/completed")
         if method in ("thread/status/changed", "turn/started", "turn/completed",
                       "account/rateLimits/updated"):
             phone_event = method
@@ -2485,25 +2523,61 @@ class BridgeServer:
                     return
             await self._schedule_codex_refresh()
 
+    def _schedule_native_thread_push(self, thread_id: str,
+                                     immediate: bool = False) -> None:
+        """Coalesce high-frequency native deltas into small task updates."""
+        if not thread_id:
+            return
+        debounce = getattr(self, "codex_native_debounce", None)
+        if debounce is None:
+            debounce = {}
+            self.codex_native_debounce = debounce
+        previous = debounce.pop(thread_id, None)
+        if previous is not None:
+            previous.cancel()
+        loop = asyncio.get_running_loop()
+        delay = 0.0 if immediate else 0.08
+        debounce[thread_id] = loop.call_later(
+            delay, lambda: asyncio.create_task(
+                self._publish_native_thread_change(thread_id)))
+
+    async def _publish_native_thread_change(self, thread_id: str) -> None:
+        self.codex_native_debounce.pop(thread_id, None)
+        if getattr(self, "codex", None) is None:
+            return
+        locks = getattr(self, "codex_native_push_locks", None)
+        if locks is None:
+            locks = {}
+            self.codex_native_push_locks = locks
+        lock = locks.setdefault(thread_id, asyncio.Lock())
+        async with lock:
+            try:
+                detail = await self.codex.native_thread_detail(thread_id)
+            except Exception:
+                # The durable history observer covers process reconnects and
+                # turns owned by Codex Desktop.
+                await self._publish_rollout_change(thread_id)
+                return
+            await self._publish_rollout_detail(thread_id, detail)
+
     async def _open_completed_codex_thread(self, thread_id: str) -> None:
-        # The bridge and Codex Desktop are separate app-server clients. Release
-        # the bridge-owned runtime completely so the desktop can reload the
-        # persisted turn instead of keeping its stale in-memory copy.
+        # Release only this Thread's writer. Keep Starly's single App Server
+        # process alive so other tasks, model discovery and phone subscriptions
+        # retain one stable event source.
         if self.codex_refresh_task and not self.codex_refresh_task.done():
             self.codex_refresh_task.cancel()
             await asyncio.gather(self.codex_refresh_task, return_exceptions=True)
         self.codex_refresh_task = None
         if self.codex:
             await self.codex.release_thread(thread_id)
-            await self.codex.stop()
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(0.2)
         opened = await asyncio.to_thread(open_codex_thread, thread_id)
         await self._broadcast({
             "type": "codex_event",
             "event": "desktop/opened" if opened else "desktop/openFailed",
             "params": {"threadId": thread_id},
         })
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(0.2)
         await self._schedule_codex_refresh()
 
     async def _schedule_codex_refresh(self) -> None:

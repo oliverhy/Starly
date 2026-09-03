@@ -10,6 +10,7 @@ import {
   parseCodexThread
 } from '../model/CodexModels';
 import gatewayCryptoService from './GatewayCryptoService';
+import pairingDiscoveryService, { DiscoveredComputer } from './PairingDiscoveryService';
 
 class CodexWireMessage {
   type: string = '';
@@ -79,6 +80,7 @@ export class GatewayPeerDevice {
 
 export interface RemoteClientListener {
   onConnectionChanged(isConnected: boolean, message: string): void;
+  onLanEndpointChanged(host: string, port: number): void;
   onAcknowledged(messageId: string, operation: string, message: string): void;
   onError(message: string, messageId?: string, operation?: string): void;
   onCodexSnapshot(snapshot: CodexSnapshot): void;
@@ -118,6 +120,9 @@ class RemoteInputClient {
   private lanProbeTimer: number = -1;
   private lanProbeTimeoutTimer: number = -1;
   private lanProbeSocket: webSocket.WebSocket | null = null;
+  private lanProbeRunning: boolean = false;
+  private lanProbeGeneration: number = 0;
+  private lanProbeDelayMs: number = 1200;
   private activeTransport: string = '';
   private gatewayRetryTimer: number = -1;
   private pendingGatewayMessages: Map<string, string> = new Map<string, string>();
@@ -161,6 +166,7 @@ class RemoteInputClient {
     }
     this.currentConfig = config;
     this.shouldReconnect = true;
+    this.lanProbeDelayMs = 1200;
     const preferredTransport = config.mode === 'gateway' ? 'gateway' :
       (config.hasLan() ? 'lan' : 'gateway');
     return await this.switchTransport(preferredTransport, false);
@@ -930,70 +936,148 @@ class RemoteInputClient {
   private scheduleLanProbe(): void {
     const config = this.currentConfig;
     if (!this.shouldReconnect || !this.connected || config === null ||
-      config.mode !== 'auto' || this.activeTransport !== 'gateway' || !config.hasLan() ||
-      this.lanProbeTimer >= 0 || this.lanProbeSocket !== null) {
+      config.mode !== 'auto' || this.activeTransport !== 'gateway' || config.token.length < 16 ||
+      this.lanProbeTimer >= 0 || this.lanProbeSocket !== null || this.lanProbeRunning) {
       return;
     }
+    const delay = this.lanProbeDelayMs;
+    this.lanProbeDelayMs = 12000;
     this.lanProbeTimer = setTimeout((): void => {
       this.lanProbeTimer = -1;
       this.startLanProbe();
-    }, 12000);
+    }, delay);
   }
 
   private startLanProbe(): void {
+    if (this.lanProbeRunning) {
+      return;
+    }
+    const generation = this.lanProbeGeneration + 1;
+    this.lanProbeGeneration = generation;
+    this.lanProbeRunning = true;
+    this.runLanProbe(generation).finally((): void => {
+      if (this.lanProbeGeneration !== generation) {
+        return;
+      }
+      this.lanProbeRunning = false;
+      this.scheduleLanProbe();
+    });
+  }
+
+  private async runLanProbe(generation: number): Promise<void> {
     const config = this.currentConfig;
     if (!this.shouldReconnect || !this.connected || config === null ||
-      config.mode !== 'auto' || this.activeTransport !== 'gateway' || !config.hasLan()) {
+      config.mode !== 'auto' || this.activeTransport !== 'gateway' || config.token.length < 16) {
       return;
+    }
+    const discovered = await pairingDiscoveryService.discover().catch(
+      (): DiscoveredComputer[] => []);
+    if (!this.isLanProbeCurrent(generation, config)) {
+      return;
+    }
+    const current = new DiscoveredComputer();
+    current.host = config.host.trim();
+    current.port = config.port;
+    const matchingComputer = config.targetDeviceId.length > 0 ? discovered.find(
+      (computer: DiscoveredComputer): boolean => computer.deviceId.length > 0 &&
+        computer.deviceId === config.targetDeviceId) : undefined;
+    const candidates: DiscoveredComputer[] = [];
+    if (matchingComputer !== undefined) {
+      candidates.push(matchingComputer);
+    }
+    if (config.hasLan()) {
+      candidates.push(current);
+    }
+    if (config.targetDeviceId.length === 0) {
+      candidates.push(...discovered);
+    }
+    const attempted: Set<string> = new Set<string>();
+    for (let index = 0; index < candidates.length; index += 1) {
+      const candidate = candidates[index];
+      const key = candidate.key();
+      if (attempted.has(key) || !this.isLanProbeCurrent(generation, config)) {
+        continue;
+      }
+      attempted.add(key);
+      if (await this.probeLanEndpoint(config, candidate, generation)) {
+        return;
+      }
+    }
+  }
+
+  private isLanProbeCurrent(generation: number, config: PairingConfig): boolean {
+    return this.lanProbeGeneration === generation && this.currentConfig === config &&
+      this.shouldReconnect && this.connected && config.mode === 'auto' &&
+      this.activeTransport === 'gateway';
+  }
+
+  private probeLanEndpoint(config: PairingConfig, computer: DiscoveredComputer,
+    generation: number): Promise<boolean> {
+    if (!this.isLanProbeCurrent(generation, config)) {
+      return Promise.resolve(false);
     }
     const probe = webSocket.createWebSocket();
     this.lanProbeSocket = probe;
-    let promoted = false;
-    const finishFailedProbe = (): void => {
-      if (promoted || this.lanProbeSocket !== probe) {
-        return;
-      }
-      this.lanProbeSocket = null;
-      if (this.lanProbeTimeoutTimer >= 0) {
-        clearTimeout(this.lanProbeTimeoutTimer);
-        this.lanProbeTimeoutTimer = -1;
-      }
-      try {
-        probe.off('open');
-        probe.off('message');
-        probe.off('close');
-        probe.off('error');
-        probe.close().catch((): boolean => false);
-      } catch (_error) {
-      }
-      this.scheduleLanProbe();
-    };
-    probe.on('message', (error, value): void => {
-      if (error || typeof value !== 'string' || this.lanProbeSocket !== probe) {
-        return;
-      }
-      try {
-        const message = JSON.parse(value) as Record<string, Object>;
-        if (String(message['type'] ?? '') !== 'hello') {
+    return new Promise<boolean>((resolve: (value: boolean) => void): void => {
+      let settled = false;
+      const finishFailedProbe = (): void => {
+        if (settled) {
           return;
         }
-        promoted = true;
-        this.promoteLanProbe(probe, config, message);
-      } catch (_error) {
-      }
+        settled = true;
+        if (this.lanProbeSocket === probe) {
+          this.lanProbeSocket = null;
+        }
+        if (this.lanProbeTimeoutTimer >= 0) {
+          clearTimeout(this.lanProbeTimeoutTimer);
+          this.lanProbeTimeoutTimer = -1;
+        }
+        try {
+          probe.off('open');
+          probe.off('message');
+          probe.off('close');
+          probe.off('error');
+          probe.close().catch((): boolean => false);
+        } catch (_error) {
+        }
+        resolve(false);
+      };
+      probe.on('message', (error, value): void => {
+        if (settled || error || typeof value !== 'string' || this.lanProbeSocket !== probe ||
+          !this.isLanProbeCurrent(generation, config)) {
+          return;
+        }
+        try {
+          const message = JSON.parse(value) as Record<string, Object>;
+          if (String(message['type'] ?? '') !== 'hello') {
+            return;
+          }
+          settled = true;
+          this.promoteLanProbe(probe, config, message, computer.host, computer.port);
+          resolve(true);
+        } catch (_error) {
+        }
+      });
+      probe.on('close', (): void => finishFailedProbe());
+      probe.on('error', (): void => finishFailedProbe());
+      probe.connect(this.lanEndpointUrl(config, computer.host, computer.port)).then(
+        (opened: boolean): void => {
+          if (!opened) {
+            finishFailedProbe();
+          }
+        }).catch((): void => finishFailedProbe());
+      this.lanProbeTimeoutTimer = setTimeout((): void => finishFailedProbe(), 2600);
     });
-    probe.on('close', (): void => finishFailedProbe());
-    probe.on('error', (): void => finishFailedProbe());
-    probe.connect(config.getWebSocketUrl('lan')).then((opened: boolean): void => {
-      if (!opened) {
-        finishFailedProbe();
-      }
-    }).catch((): void => finishFailedProbe());
-    this.lanProbeTimeoutTimer = setTimeout((): void => finishFailedProbe(), 2600);
+  }
+
+  private lanEndpointUrl(config: PairingConfig, host: string, port: number): string {
+    const deviceQuery = config.deviceId.length > 0 ?
+      `&deviceId=${encodeURIComponent(config.deviceId)}` : '';
+    return `ws://${host.trim()}:${port}/?token=${encodeURIComponent(config.token)}` + deviceQuery;
   }
 
   private promoteLanProbe(probe: webSocket.WebSocket, config: PairingConfig,
-    hello: Record<string, Object>): void {
+    hello: Record<string, Object>, host: string, port: number): void {
     if (this.lanProbeSocket !== probe || this.activeTransport !== 'gateway') {
       return;
     }
@@ -1024,6 +1108,12 @@ class RemoteInputClient {
     this.activeTransport = 'lan';
     this.connected = true;
     this.reconnectAttempt = 0;
+    this.lanProbeDelayMs = 1200;
+    if (config.host.trim() !== host.trim() || config.port !== port) {
+      config.host = host.trim();
+      config.port = port;
+      this.listener?.onLanEndpointChanged(config.host, config.port);
+    }
     this.clearGatewayRetryTimer();
     this.attachPromotedLanSocket(probe);
     this.handlePayload(hello, 'lan');
@@ -1062,6 +1152,8 @@ class RemoteInputClient {
   }
 
   private clearLanProbe(): void {
+    this.lanProbeGeneration += 1;
+    this.lanProbeRunning = false;
     if (this.lanProbeTimer >= 0) {
       clearTimeout(this.lanProbeTimer);
       this.lanProbeTimer = -1;

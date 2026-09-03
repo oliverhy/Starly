@@ -24,7 +24,9 @@ from pc.starly_bridge import (BridgeApp, BridgeConfig, BridgeServer, CODEX_COMPO
                               desktop_speed_labels, find_available_port,
                               format_paired_devices, normalize_approval,
                               normalize_gateway_url)
-from pc.codex_client import (SNAPSHOT_THREAD_LIMIT, CodexAppServerClient, _item_content,
+from pc.codex_client import (SNAPSHOT_STATUS_RECONCILE_LIMIT, SNAPSHOT_THREAD_LIMIT,
+                             CodexAppServerClient, _item_content,
+                             _reset_rollout_history_index_cache,
                              normalize_snapshot, normalize_thread, read_rollout_thread_detail,
                              read_thread_goal)
 from pc.codex_queue import CodexQueueItem, CodexQueueStore
@@ -387,7 +389,8 @@ class BridgeProtocolTests(unittest.TestCase):
                     return {"title": "指定任务", "status": "idle", "messages": []}
 
                 async def send_message(self, thread_id: str, text: str, *_args: object,
-                                       allow_steer: bool = True) -> dict[str, object]:
+                                       allow_steer: bool = True,
+                                       **_kwargs: object) -> dict[str, object]:
                     sent.append((thread_id, text, allow_steer))
                     asyncio.get_running_loop().call_soon(
                         server._signal_codex_queue_terminal, thread_id, "completed")
@@ -570,20 +573,88 @@ class BridgeProtocolTests(unittest.TestCase):
 
     def test_codex_message_resumes_persisted_thread_before_turn(self) -> None:
         client = CodexAppServerClient()
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        async def fake_request(method: str, params: dict[str, object] | None = None,
+                               timeout: float = 15) -> dict[str, object]:
+            _ = timeout
+            calls.append((method, params or {}))
+            if method == "thread/resume":
+                return {"thread": {"id": "thread-1", "turns": []}}
+            return {}
+
+        client.request = fake_request
+        asyncio.run(client.send_message(
+            "thread-1", "继续处理", client_user_message_id="phone-message-1"))
+
+        self.assertEqual([call[0] for call in calls], ["thread/resume", "turn/start"])
+        self.assertEqual(calls[1][1]["clientUserMessageId"], "phone-message-1")
+
+    def test_subscribed_thread_reads_native_app_server_before_rollout(self) -> None:
+        client = CodexAppServerClient()
+        client.subscribed_threads.add("thread-1")
         calls: list[str] = []
 
         async def fake_request(method: str, _params: dict[str, object] | None = None,
                                timeout: float = 15) -> dict[str, object]:
             _ = timeout
             calls.append(method)
-            if method == "thread/resume":
-                return {"thread": {"id": "thread-1", "turns": []}}
-            return {}
+            return {"thread": {
+                "id": "thread-1", "status": {"type": "idle"},
+                "turns": [{
+                    "id": "turn-1", "status": "completed", "startedAt": 10,
+                    "completedAt": 11,
+                    "items": [{"id": "item-1", "type": "agentMessage",
+                               "text": "原生实时回复"}],
+                }],
+            }}
 
         client.request = fake_request
-        asyncio.run(client.send_message("thread-1", "继续处理"))
+        detail = asyncio.run(client.thread_detail("thread-1"))
 
-        self.assertEqual(calls, ["thread/resume", "turn/start"])
+        self.assertEqual(calls, ["thread/read"])
+        self.assertEqual(detail["messages"][0]["text"], "原生实时回复")
+        self.assertEqual(detail["messages"][0]["id"], "item-1")
+
+    def test_native_and_rollout_views_share_codex_item_id(self) -> None:
+        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        item_id = "msg_shared_assistant_1"
+        client = CodexAppServerClient()
+        native = client._normalize_thread_detail({
+            "id": thread_id, "status": {"type": "idle"},
+            "turns": [{
+                "id": "turn-1", "status": "completed",
+                "startedAt": 10, "completedAt": 11,
+                "items": [{"id": item_id, "type": "agentMessage",
+                           "text": "同一条回复"}],
+            }],
+        })
+        with tempfile.TemporaryDirectory() as temp_dir:
+            session_dir = Path(temp_dir) / "sessions" / "2026" / "07" / "15"
+            session_dir.mkdir(parents=True)
+            rollout = session_dir / f"rollout-test-{thread_id}.jsonl"
+            records = [
+                {"timestamp": "2026-07-15T01:00:00Z", "type": "session_meta",
+                 "payload": {"session_id": thread_id, "cwd": r"C:\work\Starly"}},
+                {"timestamp": "2026-07-15T01:00:01Z", "type": "event_msg",
+                 "payload": {"type": "task_started", "turn_id": "turn-1"}},
+                {"timestamp": "2026-07-15T01:00:11Z", "type": "response_item",
+                 "payload": {"type": "message", "role": "assistant", "id": item_id,
+                             "content": [{"type": "output_text",
+                                          "text": "同一条回复"}]}},
+                {"timestamp": "2026-07-15T01:00:12Z", "type": "event_msg",
+                 "payload": {"type": "task_complete", "turn_id": "turn-1"}},
+            ]
+            rollout.write_text("\n".join(json.dumps(item, ensure_ascii=False)
+                                            for item in records) + "\n", encoding="utf-8")
+            _reset_rollout_history_index_cache()
+            with mock.patch.dict(os.environ, {"CODEX_HOME": temp_dir}):
+                persisted = read_rollout_thread_detail(thread_id)
+            _reset_rollout_history_index_cache()
+
+        assert persisted is not None
+        self.assertEqual(native["messages"][0]["id"], item_id)
+        self.assertEqual(persisted["messages"][0]["id"], item_id)
 
     def test_queue_send_refuses_to_steer_an_active_turn(self) -> None:
         client = CodexAppServerClient()
@@ -659,6 +730,22 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(role, "assistant")
         self.assertEqual(text, "结果如下：预览")
         self.assertEqual(images, ["https://example.com/result.png"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows Markdown path compatibility test")
+    def test_codex_history_extracts_slash_prefixed_windows_image(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image_path = Path(temp_dir) / "result image.png"
+            Image.new("RGB", (24, 16), "#4477AA").save(image_path)
+            markdown_path = "/" + image_path.as_posix()
+            role, text, images = _item_content({
+                "type": "agentMessage",
+                "text": f"最终截图：![预览](<{markdown_path}>)",
+            })
+
+        self.assertEqual(role, "assistant")
+        self.assertEqual(text, "最终截图：预览")
+        self.assertEqual(len(images), 1)
+        self.assertTrue(images[0].startswith("data:image/jpeg;base64,"))
 
     def test_rollout_exposes_generated_image_as_paginated_message(self) -> None:
         thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
@@ -809,6 +896,44 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual([item["text"] for item in detail["messages"]],
                          ["测试任务", "正在处理"])
 
+    def test_rollout_supports_response_item_assistant_and_hides_control_messages(self) -> None:
+        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            session_dir = Path(temp_dir) / "sessions" / "2026" / "07" / "15"
+            session_dir.mkdir(parents=True)
+            rollout = session_dir / f"rollout-test-{thread_id}.jsonl"
+            records = [
+                {"timestamp": "2026-07-15T01:00:00Z", "type": "session_meta",
+                 "payload": {"session_id": thread_id, "cwd": r"C:\work\Starly"}},
+                {"timestamp": "2026-07-15T01:00:01Z", "type": "event_msg",
+                 "payload": {"type": "task_started", "turn_id": "turn-1"}},
+                {"timestamp": "2026-07-15T01:00:02Z", "type": "response_item",
+                 "payload": {"type": "message", "role": "user",
+                             "content": [{"type": "input_text", "text": "真实问题"}]}},
+                {"timestamp": "2026-07-15T01:00:03Z", "type": "response_item",
+                 "payload": {"type": "message", "role": "assistant",
+                             "id": "item-assistant-1",
+                             "content": [{"type": "output_text", "text":
+                                          "新版回复\n<oai-mem-citation>内部索引</oai-mem-citation>"}]}},
+                {"timestamp": "2026-07-15T01:00:04Z", "type": "response_item",
+                 "payload": {"type": "message", "role": "user",
+                             "content": [{"type": "input_text",
+                                          "text": "<turn_aborted>内部控制记录</turn_aborted>"}]}},
+                {"timestamp": "2026-07-15T01:00:05Z", "type": "event_msg",
+                 "payload": {"type": "task_complete", "turn_id": "turn-1"}},
+            ]
+            rollout.write_text("\n".join(json.dumps(item, ensure_ascii=False)
+                                            for item in records) + "\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"CODEX_HOME": temp_dir}):
+                detail = read_rollout_thread_detail(thread_id)
+
+        assert detail is not None
+        self.assertEqual([(item["role"], item["text"]) for item in detail["messages"]],
+                         [("user", "真实问题"), ("assistant", "新版回复")])
+        self.assertEqual(detail["messages"][-1]["id"], "item-assistant-1")
+        self.assertEqual(detail["status"], "idle")
+
     def test_thread_detail_uses_latest_desktop_model_effort_and_permissions(self) -> None:
         thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -890,6 +1015,68 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertTrue(latest["hasMoreBefore"])
         self.assertTrue(older["hasMoreBefore"])
         self.assertFalse(oldest["hasMoreBefore"])
+
+    def test_rollout_history_index_only_scans_appended_bytes(self) -> None:
+        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            codex_home = Path(temp_dir)
+            session_dir = codex_home / "sessions" / "2026" / "07" / "15"
+            session_dir.mkdir(parents=True)
+            rollout = session_dir / f"rollout-test-{thread_id}.jsonl"
+            index_path = codex_home / "rollout-index.json"
+            first_records = [
+                {"timestamp": "2026-07-15T01:00:00Z", "type": "session_meta",
+                 "payload": {"session_id": thread_id, "cwd": r"C:\work\Starly"}},
+                {"timestamp": "2026-07-15T01:00:01Z", "type": "event_msg",
+                 "payload": {"type": "task_started", "turn_id": "turn-1"}},
+                {"timestamp": "2026-07-15T01:00:02Z", "type": "event_msg",
+                 "payload": {"type": "agent_message", "message": "第一条回复",
+                             "turn_id": "turn-1"}},
+                {"timestamp": "2026-07-15T01:00:03Z", "type": "event_msg",
+                 "payload": {"type": "task_complete", "turn_id": "turn-1"}},
+            ]
+            rollout.write_text("\n".join(json.dumps(item, ensure_ascii=False)
+                                            for item in first_records) + "\n",
+                               encoding="utf-8")
+            environment = {
+                "CODEX_HOME": temp_dir,
+                "STARLY_ROLLOUT_INDEX_PATH": str(index_path),
+            }
+            _reset_rollout_history_index_cache()
+            with mock.patch.dict(os.environ, environment):
+                first = read_rollout_thread_detail(thread_id)
+                first_index = json.loads(index_path.read_text(encoding="utf-8"))
+                first_entry = first_index["threads"][thread_id]
+                first_offsets = list(first_entry["detailOffsets"])
+                first_size = int(first_entry["sourceSize"])
+
+                appended_records = [
+                    {"timestamp": "2026-07-15T01:01:01Z", "type": "event_msg",
+                     "payload": {"type": "task_started", "turn_id": "turn-2"}},
+                    {"timestamp": "2026-07-15T01:01:02Z", "type": "event_msg",
+                     "payload": {"type": "agent_message", "message": "增量回复",
+                                 "turn_id": "turn-2"}},
+                    {"timestamp": "2026-07-15T01:01:03Z", "type": "event_msg",
+                     "payload": {"type": "task_complete", "turn_id": "turn-2"}},
+                ]
+                with rollout.open("a", encoding="utf-8") as handle:
+                    handle.write("\n".join(json.dumps(item, ensure_ascii=False)
+                                              for item in appended_records) + "\n")
+                second = read_rollout_thread_detail(thread_id)
+                second_index = json.loads(index_path.read_text(encoding="utf-8"))
+                second_entry = second_index["threads"][thread_id]
+
+            _reset_rollout_history_index_cache()
+
+        assert first is not None and second is not None
+        self.assertEqual(first["messages"][-1]["text"], "第一条回复")
+        self.assertEqual(second["messages"][-1]["text"], "增量回复")
+        self.assertEqual(second["status"], "idle")
+        self.assertGreater(int(second_entry["sourceSize"]), first_size)
+        second_offsets = second_entry["detailOffsets"]
+        self.assertEqual(second_offsets[:len(first_offsets)], first_offsets)
+        self.assertTrue(all(offset >= first_size
+                            for offset in second_offsets[len(first_offsets):]))
 
     def test_persisted_completion_replaces_stale_active_cache(self) -> None:
         thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
@@ -977,6 +1164,22 @@ class BridgeProtocolTests(unittest.TestCase):
                 asyncio.run(client._reconcile_snapshot_thread_statuses([thread]))
 
         self.assertEqual(client.thread_status[thread_id], "idle")
+
+    def test_cold_snapshot_reconciles_only_recent_unloaded_threads(self) -> None:
+        client = CodexAppServerClient()
+        threads = [{
+            "id": f"00000000-0000-0000-0000-{index:012d}",
+            "status": "notLoaded", "updatedAt": 100 - index,
+        } for index in range(SNAPSHOT_STATUS_RECONCILE_LIMIT + 5)]
+
+        with mock.patch(
+                "pc.codex_client.read_rollout_thread_detail",
+                return_value=None) as reader:
+            asyncio.run(client._reconcile_snapshot_thread_statuses(threads))
+
+        self.assertEqual(reader.call_count, SNAPSHOT_STATUS_RECONCILE_LIMIT)
+        self.assertEqual(
+            client.thread_status[threads[-1]["id"]], "idle")
 
     def test_snapshot_does_not_apply_older_completed_rollout_to_new_turn(self) -> None:
         thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
@@ -1349,7 +1552,7 @@ class BridgeProtocolTests(unittest.TestCase):
 
         self.assertEqual(broadcasts, ["turn/failed"])
 
-    def test_completed_turn_releases_bridge_runtime_before_desktop_open(self) -> None:
+    def test_completed_turn_keeps_bridge_runtime_alive_before_desktop_open(self) -> None:
         server = BridgeServer.__new__(BridgeServer)
         server.codex_refresh_task = None
         order: list[str] = []
@@ -1380,7 +1583,7 @@ class BridgeProtocolTests(unittest.TestCase):
             bridge_module.open_codex_thread = original_open
 
         self.assertEqual(order, [
-            "release:thread-1", "stop", "open:thread-1", "desktop/opened", "refresh",
+            "release:thread-1", "open:thread-1", "desktop/opened", "refresh",
         ])
 
     def test_codex_refresh_announces_when_reads_are_safe_again(self) -> None:
@@ -1471,7 +1674,9 @@ class BridgeProtocolTests(unittest.TestCase):
             return {"turn": {"id": "turn-new"}}
 
         client.request = fake_request
-        result = asyncio.run(client.create_thread(r"C:\work\Starly", "run tests"))
+        result = asyncio.run(client.create_thread(
+            r"C:\work\Starly", "run tests",
+            client_user_message_id="phone-create-1"))
 
         self.assertEqual(result["threadId"], "thread-new")
         self.assertEqual(calls[0], ("thread/start", {
@@ -1480,6 +1685,57 @@ class BridgeProtocolTests(unittest.TestCase):
             "sandbox": "workspace-write",
         }))
         self.assertEqual(calls[1][0], "turn/start")
+        self.assertEqual(calls[1][1]["clientUserMessageId"], "phone-create-1")
+
+    def test_native_thread_push_broadcasts_detail_without_snapshot_poll(self) -> None:
+        server = BridgeServer.__new__(BridgeServer)
+        server.rollout_states = {}
+        server.codex_snapshot_cache = {False: (0.0, {})}
+        server.codex_native_debounce = {}
+        server.codex_native_push_locks = {}
+        broadcasts: list[dict[str, object]] = []
+
+        class FakeCodex:
+            def __init__(self) -> None:
+                self.thread_status: dict[str, str] = {}
+                self.thread_metadata: dict[str, dict[str, object]] = {}
+
+            async def native_thread_detail(self, thread_id: str) -> dict[str, object]:
+                return {
+                    "id": thread_id, "title": "实时任务", "preview": "",
+                    "cwd": r"C:\work\Starly", "status": "active",
+                    "activeTurnId": "turn-live", "updatedAt": 20,
+                    "messages": [{
+                        "id": "message-live", "role": "assistant", "text": "流式回复",
+                        "images": [], "timestamp": 20, "turnId": "turn-live",
+                    }], "activities": [],
+                }
+
+        async def fake_broadcast(message: dict[str, object]) -> None:
+            broadcasts.append(message)
+
+        server.codex = FakeCodex()
+        server._broadcast = fake_broadcast
+        asyncio.run(server._publish_native_thread_change("thread-1"))
+
+        self.assertEqual(broadcasts[0]["type"], "codex_thread")
+        self.assertEqual(broadcasts[0]["thread"]["messages"][0]["text"], "流式回复")
+        self.assertEqual(server.codex.thread_status["thread-1"], "active")
+        self.assertEqual(server.codex_snapshot_cache, {})
+
+    def test_message_signature_ignores_source_only_timestamp_and_turn_metadata(self) -> None:
+        native = {
+            "id": "msg-shared", "role": "assistant", "text": "同一条回复",
+            "images": [], "timestamp": 20, "turnId": "turn-native",
+        }
+        rollout = {
+            "id": "msg-shared", "role": "assistant", "text": "同一条回复",
+            "images": [], "timestamp": 21, "turnId": "rollout-timestamp",
+        }
+
+        self.assertEqual(
+            BridgeServer._message_signature(native),
+            BridgeServer._message_signature(rollout))
 
     def test_remote_approval_is_answered_once(self) -> None:
         client = CodexAppServerClient()
@@ -1549,7 +1805,8 @@ class BridgeProtocolTests(unittest.TestCase):
                     return {"status": "idle", "messages": []}
 
                 async def send_message(self, thread_id: str, text: str, *_args: object,
-                                       allow_steer: bool = True) -> dict[str, object]:
+                                       allow_steer: bool = True,
+                                       **_kwargs: object) -> dict[str, object]:
                     self_outer.assertFalse(allow_steer)
                     sent.append(text)
                     asyncio.get_running_loop().call_soon(

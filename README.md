@@ -41,7 +41,8 @@ Starly 是一套自建的 HarmonyOS → Windows 远程输入与 Codex Remote 方
 - 可自定义 Gateway 地址、Pairing ID 和首次接入 Token。
 - 普通输入模式通过 Windows `SendInput` 向当前焦点输入框发送文字。
 - Codex 支持两种发送方式：
-  - 后台任务模式：通过本机 Codex App Server 发送和读取任务。
+  - 后台任务模式：通过 Bridge 生命周期内唯一、长期运行的本机 Codex App Server
+    发送任务；原生 Turn/Item 事件实时推送，任务记录仅用于断线补偿。
   - 桌面输入框模式：定位 Codex 桌面端的真实输入框，可选择 Enter 或 Ctrl+Enter。
 - 监听 Codex 本地任务事件，主动推送开始、回复、审批和完成状态；完整快照仅用于校准。
 - Windows DPAPI 保护局域网密钥、公网凭证、会话令牌和设备私钥。
@@ -217,7 +218,11 @@ sudo bash install-ip.sh 203.0.113.10 admin@example.com
 ## Codex Remote 使用说明
 
 - Remote 首页任务按最近更新时间排序，置顶任务除外。
-- “正在执行”来自 PC 任务事件；手机会在后台使用完整快照修正漏失状态。
+- “正在执行”与完成状态优先来自 PC App Server 原生任务事件；手机断线后使用
+  完整快照和增量任务记录修正漏失状态。同一轮已经收到完成事件后，不会被稍晚
+  写入的旧 `task_started` 记录改回“正在执行”。
+- 新连接会先收到完整任务和队列快照，再加入实时广播，避免冷启动被旧任务增量
+  插队；冷启动只主动核对最近任务，较早历史在打开时按需恢复。
 - 手机显示的模型、推理强度、速度和额度来自当前 PC 的 Codex 接口，不是手机内置固定列表。
 - 桌面输入框模式依赖可见的 Codex 窗口和 Windows UI Automation。
 - 后台任务模式不要求 Codex 输入框获得焦点。

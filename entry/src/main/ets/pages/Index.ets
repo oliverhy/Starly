@@ -59,6 +59,7 @@ class PageRemoteListener implements RemoteClientListener {
   private gatewayDevicesCallback: (devices: GatewayPeerDevice[], selectedDeviceId: string) => void;
   private gatewayIdentityCallback: (privateKey: string, publicKey: string,
     peerKeysJson: string, sessionToken: string, deviceCredential: string) => void;
+  private lanEndpointCallback: (host: string, port: number) => void;
 
   constructor(connectionCallback: (isConnected: boolean, message: string) => void,
     acknowledgeCallback: (messageId: string, operation: string, message: string) => void,
@@ -75,7 +76,8 @@ class PageRemoteListener implements RemoteClientListener {
       peerCountersJson: string) => void,
     gatewayDevicesCallback: (devices: GatewayPeerDevice[], selectedDeviceId: string) => void,
     gatewayIdentityCallback: (privateKey: string, publicKey: string,
-      peerKeysJson: string, sessionToken: string, deviceCredential: string) => void) {
+      peerKeysJson: string, sessionToken: string, deviceCredential: string) => void,
+    lanEndpointCallback: (host: string, port: number) => void) {
     this.connectionCallback = connectionCallback;
     this.acknowledgeCallback = acknowledgeCallback;
     this.errorCallback = errorCallback;
@@ -90,10 +92,15 @@ class PageRemoteListener implements RemoteClientListener {
     this.gatewayCryptoCallback = gatewayCryptoCallback;
     this.gatewayDevicesCallback = gatewayDevicesCallback;
     this.gatewayIdentityCallback = gatewayIdentityCallback;
+    this.lanEndpointCallback = lanEndpointCallback;
   }
 
   onConnectionChanged(isConnected: boolean, message: string): void {
     this.connectionCallback(isConnected, message);
+  }
+
+  onLanEndpointChanged(host: string, port: number): void {
+    this.lanEndpointCallback(host, port);
   }
 
   onAcknowledged(messageId: string, operation: string, message: string): void {
@@ -638,6 +645,12 @@ struct Index {
         this.gatewayPeerPublicKeysJson = peerKeysJson;
         this.gatewaySessionToken = sessionToken;
         this.gatewayDeviceCredential = deviceCredential;
+        const config = this.readConfigFromForm();
+        pairingStore.save(this.getContext(), config).catch((): void => {});
+      },
+      (host: string, port: number): void => {
+        this.host = host;
+        this.portText = port.toString();
         const config = this.readConfigFromForm();
         pairingStore.save(this.getContext(), config).catch((): void => {});
       }
@@ -2860,7 +2873,7 @@ struct Index {
           ListItem() {
             this.buildCodexMessageBubble(message)
           }
-        }, (message: CodexMessage): string => message.id)
+        }, (message: CodexMessage): string => `${this.codexDetailVersion}-${message.id}`)
         if (this.isSelectedCodexRunning()) {
           ListItem() {
             Row() {
@@ -3224,7 +3237,8 @@ struct Index {
           ListItem() {
             this.buildCodexRemoteMessage(message)
           }
-        }, (message: CodexMessage): string => `remote-${message.id}`)
+        }, (message: CodexMessage): string =>
+          `remote-${this.codexDetailVersion}-${message.id}`)
         if (!this.codexNewTaskMode && this.isSelectedCodexRunning()) {
           ListItem() {
             Row({ space: 6 }) {
@@ -6367,7 +6381,7 @@ struct Index {
           }
         }
         this.reconcileRestoredCodexUnread(detail.messages);
-        this.selectedCodexMessages = [...detail.messages];
+        this.selectedCodexMessages = this.deduplicateCodexMessages(detail.messages);
         this.codexHistoryHasMore = detail.hasMoreBefore;
         this.codexDetailVersion += 1;
         this.scheduleInitialCodexChatScroll();
@@ -6429,15 +6443,15 @@ struct Index {
   }
 
   private mergeLatestCodexMessages(incoming: CodexMessage[]): void {
-    if (incoming.length === 0) {
-      return;
-    }
-    const merged = [...this.selectedCodexMessages];
-    let changed = false;
+    const merged = this.deduplicateCodexMessages(this.selectedCodexMessages);
+    let changed = merged.length !== this.selectedCodexMessages.length;
     let appended = 0;
     for (let incomingIndex = 0; incomingIndex < incoming.length; incomingIndex += 1) {
       const next = incoming[incomingIndex];
       let existingIndex = this.codexMessageIndexById(merged, next.id);
+      if (existingIndex < 0) {
+        existingIndex = this.equivalentCodexMessageIndex(merged, next);
+      }
       if (existingIndex < 0 && next.role === 'user') {
         existingIndex = this.matchPendingCodexMessage(merged, next);
       }
@@ -6516,7 +6530,9 @@ struct Index {
     this.codexHistoryHasMore = hasMoreBefore;
     const uniqueOlder: CodexMessage[] = [];
     for (let index = 0; index < older.length; index += 1) {
-      if (this.codexMessageIndexById(this.selectedCodexMessages, older[index].id) < 0) {
+      if (this.codexMessageIndexById(this.selectedCodexMessages, older[index].id) < 0 &&
+        this.equivalentCodexMessageIndex(this.selectedCodexMessages, older[index]) < 0 &&
+        this.equivalentCodexMessageIndex(uniqueOlder, older[index]) < 0) {
         uniqueOlder.push(older[index]);
       }
     }
@@ -6620,6 +6636,51 @@ struct Index {
       }
     }
     return -1;
+  }
+
+  private equivalentCodexMessageIndex(messages: CodexMessage[], incoming: CodexMessage): number {
+    if (incoming.id.startsWith('local-')) {
+      return -1;
+    }
+    for (let index = 0; index < messages.length; index += 1) {
+      if (this.equivalentCodexMessage(messages[index], incoming)) {
+        return index;
+      }
+    }
+    return -1;
+  }
+
+  private equivalentCodexMessage(left: CodexMessage, right: CodexMessage): boolean {
+    if (left.id.startsWith('local-') || right.id.startsWith('local-') ||
+      left.role !== right.role || left.text !== right.text ||
+      left.timestamp <= 0 || left.timestamp !== right.timestamp ||
+      left.images.length !== right.images.length) {
+      return false;
+    }
+    for (let index = 0; index < left.images.length; index += 1) {
+      if (left.images[index] !== right.images[index]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private deduplicateCodexMessages(messages: CodexMessage[]): CodexMessage[] {
+    const unique: CodexMessage[] = [];
+    for (let index = 0; index < messages.length; index += 1) {
+      const message = messages[index];
+      const sameId = this.codexMessageIndexById(unique, message.id);
+      const equivalent = sameId >= 0 ? sameId :
+        this.equivalentCodexMessageIndex(unique, message);
+      if (equivalent >= 0) {
+        // Prefer the latest representation so a canonical App Server item id
+        // replaces an older hash id while cached history is reconciled.
+        unique[equivalent] = message;
+      } else {
+        unique.push(message);
+      }
+    }
+    return unique;
   }
 
   private latestPersistedCodexMessageId(messages: CodexMessage[]): string {

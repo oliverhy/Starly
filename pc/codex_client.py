@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -22,7 +23,12 @@ EventCallback = Callable[[str, JsonObject], Awaitable[None]]
 LOCAL_DETAIL_MESSAGE_LIMIT = 15
 LOCAL_ACTIVITY_LIMIT = 30
 SNAPSHOT_THREAD_LIMIT = 100
+SNAPSHOT_STATUS_RECONCILE_LIMIT = 20
 THREAD_ID_PATTERN = re.compile(r"^[0-9a-fA-F-]{36}$")
+ROLLOUT_INDEX_VERSION = 4
+_rollout_index_lock = threading.RLock()
+_rollout_index_loaded_path: Path | None = None
+_rollout_index_entries: dict[str, JsonObject] = {}
 
 
 def read_thread_goal(thread_id: str, database_path: Path | None = None) -> JsonObject:
@@ -195,16 +201,21 @@ def _local_image_data_url(raw_path: str) -> str:
     path_text = raw_path.strip()
     if not path_text:
         return ""
+    from urllib.parse import unquote, urlparse
     if path_text.startswith("file://"):
-        from urllib.parse import unquote, urlparse
         parsed = urlparse(path_text)
         decoded_path = unquote(parsed.path)
         if os.name == "nt":
             # Handle both file:///C:/... and file://C:/... forms.
             path_text = (parsed.netloc + decoded_path) if parsed.netloc else decoded_path
-            path_text = path_text.lstrip("/")
         else:
             path_text = decoded_path
+    else:
+        path_text = unquote(path_text)
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:[\\/]", path_text):
+        # Codex Markdown renders Windows paths as /C:/..., which pathlib treats
+        # as a root-relative path unless the compatibility slash is removed.
+        path_text = path_text[1:]
     path = Path(path_text)
     if not path.is_file():
         return ""
@@ -256,16 +267,19 @@ def _tool_output_images(payload: JsonObject) -> list[str]:
 
 
 def _rollout_image_message(raw_line: bytes, timestamp: object, turn_id: object,
-                           title: str, images: list[str]) -> JsonObject | None:
+                           title: str, images: list[str],
+                           item_id: object = "") -> JsonObject | None:
     unique_images = list(dict.fromkeys(source for source in images if source))
     if not unique_images:
         return None
+    timestamp_value = _timestamp_value(timestamp)
     return {
-        "id": hashlib.sha1(raw_line).hexdigest()[:24],
+        "id": _stable_message_id(
+            item_id, "assistant", title, unique_images, timestamp_value),
         "role": "assistant",
         "text": title,
         "images": unique_images,
-        "timestamp": _timestamp_value(timestamp),
+        "timestamp": timestamp_value,
         "turnId": str(turn_id or timestamp or ""),
     }
 
@@ -344,6 +358,21 @@ def _timestamp_value(value: object) -> int:
         return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
     except ValueError:
         return 0
+
+
+def _stable_message_id(item_id: object, role: str, text: str,
+                       images: list[str], timestamp: int) -> str:
+    """Use Codex's item id across native and rollout views, with a stable fallback."""
+    source_id = str(item_id or "").strip()
+    if source_id:
+        return source_id
+    identity = json.dumps({
+        "role": role,
+        "text": text.strip(),
+        "images": images,
+        "timestamp": int(timestamp or 0),
+    }, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(identity.encode("utf-8")).hexdigest()[:24]
 
 
 def _redact_activity_text(value: object, limit: int = 600) -> str:
@@ -428,14 +457,14 @@ def _rollout_activity(record: JsonObject, raw_line: bytes,
     }
 
 
-def _recent_rollout_activities(path: Path,
+def _recent_rollout_activities(path: Path, thread_id: str = "",
                                limit: int = LOCAL_ACTIVITY_LIMIT) -> list[JsonObject]:
     """Return public activity for the latest turn; never expose tool I/O or encrypted reasoning."""
     newest_first: list[JsonObject] = []
     completed_calls: set[str] = set()
     saw_latest_turn = False
     scanned = 0
-    for raw_line in _reverse_jsonl_lines(path):
+    for raw_line in _indexed_reverse_jsonl_lines(path, thread_id, "activityOffsets"):
         scanned += 1
         if scanned > 20_000:
             break
@@ -499,6 +528,208 @@ def _reverse_jsonl_lines(path: Path, chunk_size: int = 256 * 1024):
             yield buffer
 
 
+def _rollout_history_index_path() -> Path:
+    configured = os.environ.get("STARLY_ROLLOUT_INDEX_PATH", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    configured_codex_home = os.environ.get("CODEX_HOME", "").strip()
+    if configured_codex_home:
+        return Path(configured_codex_home).expanduser() / "starly_rollout_history_index.json"
+    app_data = os.environ.get("APPDATA", "").strip()
+    base = Path(app_data) if app_data else Path.home()
+    return base / "StarlyBridge" / "rollout_history_index.json"
+
+
+def _reset_rollout_history_index_cache() -> None:
+    """Reset the in-process cache; used by tests and after an index-path change."""
+    global _rollout_index_loaded_path, _rollout_index_entries
+    with _rollout_index_lock:
+        _rollout_index_loaded_path = None
+        _rollout_index_entries = {}
+
+
+def _load_rollout_history_index(index_path: Path) -> None:
+    global _rollout_index_loaded_path, _rollout_index_entries
+    if _rollout_index_loaded_path == index_path:
+        return
+    entries: dict[str, JsonObject] = {}
+    try:
+        document = json.loads(index_path.read_text(encoding="utf-8"))
+        threads = document.get("threads") if isinstance(document, dict) else None
+        if int(document.get("version", 0)) == ROLLOUT_INDEX_VERSION and \
+                isinstance(threads, dict):
+            entries = {str(key): value for key, value in threads.items()
+                       if isinstance(value, dict)}
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        entries = {}
+    _rollout_index_loaded_path = index_path
+    _rollout_index_entries = entries
+
+
+def _save_rollout_history_index(index_path: Path) -> None:
+    document = {
+        "version": ROLLOUT_INDEX_VERSION,
+        "threads": _rollout_index_entries,
+    }
+    try:
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = index_path.with_suffix(index_path.suffix + ".tmp")
+        temporary.write_text(json.dumps(document, ensure_ascii=False,
+                                        separators=(",", ":")), encoding="utf-8")
+        os.replace(temporary, index_path)
+    except (OSError, UnicodeError):
+        # The in-memory offsets are still safe to use for this Bridge process.
+        return
+
+
+def _rollout_line_categories(raw_line: bytes,
+                             view_image_call_ids: set[str]) -> tuple[bool, bool, bool]:
+    is_task_event = b'task_started' in raw_line or b'task_complete' in raw_line or \
+        b'turn_aborted' in raw_line
+    is_tool_record = b'custom_tool_call' in raw_line or b'function_call' in raw_line
+    is_view_image_record = False
+    if is_tool_record:
+        try:
+            record = json.loads(raw_line)
+            payload = record.get("payload")
+            payload = payload if isinstance(payload, dict) else {}
+            payload_type = str(payload.get("type", ""))
+            call_id = str(payload.get("call_id", ""))
+            if payload_type in ("custom_tool_call", "function_call") and \
+                    str(payload.get("name", "")).lower() == "view_image":
+                is_view_image_record = True
+                if call_id:
+                    view_image_call_ids.add(call_id)
+            elif payload_type in ("custom_tool_call_output", "function_call_output") and \
+                    call_id in view_image_call_ids:
+                is_view_image_record = True
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+    detail = b'agent_message' in raw_line or \
+        b'"role":"user"' in raw_line or b'"role": "user"' in raw_line or \
+        b'"role":"assistant"' in raw_line or b'"role": "assistant"' in raw_line or \
+        is_task_event or b'image_generation_end' in raw_line or \
+        is_view_image_record
+    activity = is_task_event or is_tool_record or \
+        b'agent_reasoning' in raw_line or b'patch_apply_end' in raw_line or \
+        b'web_search_end' in raw_line or b'mcp_tool_call_end' in raw_line or \
+        b'image_generation_end' in raw_line
+    settings = b'turn_context' in raw_line
+    return detail, activity, settings
+
+
+def _scan_rollout_offsets(path: Path, start: int,
+                          view_image_call_ids: set[str]) -> tuple[JsonObject, int]:
+    offsets: JsonObject = {
+        "detailOffsets": [],
+        "activityOffsets": [],
+        "settingsOffsets": [],
+    }
+    indexed_until = max(0, start)
+    with path.open("rb") as handle:
+        handle.seek(indexed_until)
+        while True:
+            offset = handle.tell()
+            raw_line = handle.readline()
+            if not raw_line:
+                break
+            has_newline = raw_line.endswith(b"\n")
+            if not has_newline:
+                try:
+                    json.loads(raw_line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    indexed_until = offset
+                    break
+            detail, activity, settings = _rollout_line_categories(
+                raw_line, view_image_call_ids)
+            if detail:
+                offsets["detailOffsets"].append(offset)
+            if activity:
+                offsets["activityOffsets"].append(offset)
+            if settings:
+                offsets["settingsOffsets"].append(offset)
+            indexed_until = handle.tell()
+    return offsets, indexed_until
+
+
+def _ensure_rollout_offsets(thread_id: str, path: Path) -> JsonObject:
+    index_path = _rollout_history_index_path()
+    key = thread_id or str(path.resolve()).lower()
+    with _rollout_index_lock:
+        _load_rollout_history_index(index_path)
+        stat = path.stat()
+        resolved_path = str(path.resolve())
+        existing = _rollout_index_entries.get(key)
+        existing = existing if isinstance(existing, dict) else {}
+        old_path = str(existing.get("path", ""))
+        old_size = int(existing.get("sourceSize", -1))
+        old_mtime = int(existing.get("mtimeNs", -1))
+        old_until = int(existing.get("indexedUntil", 0))
+        offsets: JsonObject = {}
+        for category in ("detailOffsets", "activityOffsets", "settingsOffsets"):
+            raw_offsets = existing.get(category)
+            offsets[category] = [int(value) for value in raw_offsets
+                                 if isinstance(value, int) and value >= 0] \
+                if isinstance(raw_offsets, list) else []
+        raw_call_ids = existing.get("viewImageCallIds")
+        view_image_call_ids = {str(value) for value in raw_call_ids if str(value)} \
+            if isinstance(raw_call_ids, list) else set()
+
+        same_source = old_path == resolved_path and old_size >= 0 and \
+            stat.st_size >= old_size
+        unchanged = same_source and stat.st_size == old_size and \
+            stat.st_mtime_ns == old_mtime and old_until == stat.st_size
+        if unchanged:
+            return offsets
+
+        # A same-sized rewrite, replacement, truncation, or path move must not
+        # reuse offsets from the old byte layout.
+        rebuild = not same_source or stat.st_size == old_size or \
+            old_until < 0 or old_until > stat.st_size
+        start = 0 if rebuild else old_until
+        for category in ("detailOffsets", "activityOffsets", "settingsOffsets"):
+            if start == 0:
+                offsets[category] = []
+            else:
+                offsets[category] = [value for value in offsets[category] if value < start]
+        if start == 0:
+            view_image_call_ids = set()
+        appended, indexed_until = _scan_rollout_offsets(
+            path, start, view_image_call_ids)
+        for category in ("detailOffsets", "activityOffsets", "settingsOffsets"):
+            offsets[category].extend(appended[category])
+        _rollout_index_entries[key] = {
+            "path": resolved_path,
+            "sourceSize": stat.st_size,
+            "indexedUntil": indexed_until,
+            "mtimeNs": stat.st_mtime_ns,
+            "detailOffsets": offsets["detailOffsets"],
+            "activityOffsets": offsets["activityOffsets"],
+            "settingsOffsets": offsets["settingsOffsets"],
+            "viewImageCallIds": sorted(view_image_call_ids),
+        }
+        _save_rollout_history_index(index_path)
+        return offsets
+
+
+def _indexed_reverse_jsonl_lines(path: Path, thread_id: str = "",
+                                 category: str = "detailOffsets"):
+    """Yield only history records relevant to the phone, newest first."""
+    try:
+        offsets_by_category = _ensure_rollout_offsets(thread_id, path)
+        offsets = offsets_by_category.get(category, [])
+        offsets = offsets if isinstance(offsets, list) else []
+        with path.open("rb") as handle:
+            for offset in reversed(offsets):
+                handle.seek(offset)
+                raw_line = handle.readline().rstrip(b"\r\n")
+                if raw_line:
+                    yield raw_line
+    except (OSError, UnicodeError, TypeError, ValueError):
+        # A damaged or temporarily unavailable index must never hide history.
+        yield from _reverse_jsonl_lines(path)
+
+
 def _find_rollout_file(thread_id: str) -> Path | None:
     if not THREAD_ID_PATTERN.fullmatch(thread_id):
         return None
@@ -540,27 +771,35 @@ def _rollout_user_message(payload: JsonObject) -> tuple[str, list[str]]:
         if not isinstance(item, dict):
             continue
         item_type = str(item.get("type", ""))
-        if item_type in ("input_text", "text"):
-            parts.append(str(item.get("text", "")))
+        if item_type in ("input_text", "output_text", "text"):
+            item_text = str(item.get("text", ""))
+            ignored_prefixes = (
+                "<environment_context>", "<recommended_plugins>",
+                "<permissions instructions>", "<app-context>",
+                "<turn_aborted>",
+            )
+            if not item_text.lstrip().startswith(ignored_prefixes):
+                parts.append(item_text)
         elif item_type in ("input_image", "image", "local_image"):
             source = _image_source(item.get(
                 "image_url", item.get("url", item.get("path"))))
             if source:
                 images.append(source)
     text, inline_images = _extract_inline_images("\n".join(parts).strip())
-    ignored_prefixes = (
-        "<environment_context>", "<recommended_plugins>",
-        "<permissions instructions>", "<app-context>",
-    )
-    if text.startswith(ignored_prefixes):
-        text = ""
     return text, images + inline_images
 
 
-def _latest_rollout_settings(path: Path, max_records: int = 20_000) -> JsonObject:
+def _strip_internal_response_blocks(text: str) -> str:
+    return re.sub(
+        r"\s*<oai-mem-citation>.*?</oai-mem-citation>\s*$",
+        "", text, flags=re.DOTALL).strip()
+
+
+def _latest_rollout_settings(path: Path, thread_id: str = "",
+                             max_records: int = 20_000) -> JsonObject:
     """Read the settings that the desktop actually used for the latest turn."""
     scanned = 0
-    for raw_line in _reverse_jsonl_lines(path):
+    for raw_line in _indexed_reverse_jsonl_lines(path, thread_id, "settingsOffsets"):
         scanned += 1
         if scanned > max_records:
             break
@@ -634,8 +873,10 @@ def read_rollout_thread_detail(thread_id: str,
     latest_turn_id = ""
     pending_view_images: dict[str, tuple[bytes, object, object, list[str]]] = {}
     cursor_found = not before_message_id
-    for raw_line in _reverse_jsonl_lines(path):
+    for raw_line in _indexed_reverse_jsonl_lines(path, thread_id):
         is_agent = b'agent_message' in raw_line
+        is_assistant = b'response_item' in raw_line and b'"role"' in raw_line and \
+            b'"assistant"' in raw_line
         is_user = b'response_item' in raw_line and b'"role"' in raw_line and \
             b'"user"' in raw_line
         is_task_event = b'task_started' in raw_line or b'task_complete' in raw_line or \
@@ -647,7 +888,7 @@ def read_rollout_thread_detail(thread_id: str,
              b'"type": "image"' in raw_line)
         is_tool_call = bool(pending_view_images) and \
             (b'custom_tool_call' in raw_line or b'function_call' in raw_line)
-        if not (is_agent or is_user or is_task_event or is_generated_image or
+        if not (is_agent or is_assistant or is_user or is_task_event or is_generated_image or
                 is_image_output or is_tool_call):
             continue
         try:
@@ -664,14 +905,33 @@ def read_rollout_thread_detail(thread_id: str,
             latest_turn_id = str(payload.get("turn_id", ""))
         visible_message: JsonObject | None = None
         if is_agent and payload_type == "agent_message":
-            text, images = _extract_inline_images(str(payload.get("message", "")))
+            text, images = _extract_inline_images(_strip_internal_response_blocks(
+                str(payload.get("message", ""))))
             if text or images:
+                timestamp = _timestamp_value(record.get("timestamp"))
                 visible_message = {
-                    "id": hashlib.sha1(raw_line).hexdigest()[:24],
+                    "id": _stable_message_id(
+                        payload.get("id"), "assistant", text, images, timestamp),
                     "role": "assistant", "text": text, "images": images,
-                    "timestamp": _timestamp_value(record.get("timestamp")),
+                    "timestamp": timestamp,
                     "turnId": str(payload.get("turn_id", "")) or
                               str(record.get("timestamp", "")),
+                }
+        elif is_assistant and payload_type == "message" and \
+                str(payload.get("role", "")) == "assistant":
+            text, images = _rollout_user_message(payload)
+            text = _strip_internal_response_blocks(text)
+            if text or images:
+                passthrough = payload.get("internal_chat_message_metadata_passthrough")
+                turn_id = str(passthrough.get("turn_id", "")) \
+                    if isinstance(passthrough, dict) else ""
+                timestamp = _timestamp_value(record.get("timestamp"))
+                visible_message = {
+                    "id": _stable_message_id(
+                        payload.get("id"), "assistant", text, images, timestamp),
+                    "role": "assistant", "text": text, "images": images,
+                    "timestamp": timestamp,
+                    "turnId": turn_id or str(record.get("timestamp", "")),
                 }
         elif is_user and payload_type == "message" and \
                 str(payload.get("role", "")) == "user":
@@ -680,10 +940,12 @@ def read_rollout_thread_detail(thread_id: str,
                 passthrough = payload.get("internal_chat_message_metadata_passthrough")
                 turn_id = str(passthrough.get("turn_id", "")) \
                     if isinstance(passthrough, dict) else ""
+                timestamp = _timestamp_value(record.get("timestamp"))
                 visible_message = {
-                    "id": hashlib.sha1(raw_line).hexdigest()[:24],
+                    "id": _stable_message_id(
+                        payload.get("id"), "user", text, images, timestamp),
                     "role": "user", "text": text, "images": images,
-                    "timestamp": _timestamp_value(record.get("timestamp")),
+                    "timestamp": timestamp,
                     "turnId": turn_id or str(record.get("timestamp", "")),
                 }
         elif payload_type == "image_generation_end":
@@ -691,7 +953,7 @@ def read_rollout_thread_detail(thread_id: str,
                 _raw_base64_image_source(payload.get("result"))
             visible_message = _rollout_image_message(
                 raw_line, record.get("timestamp"), payload.get("turn_id"),
-                "生成的图片", [source])
+                "生成的图片", [source], payload.get("id"))
         elif payload_type in ("custom_tool_call_output", "function_call_output"):
             images = _tool_output_images(payload)
             call_id = str(payload.get("call_id", ""))
@@ -735,12 +997,12 @@ def read_rollout_thread_detail(thread_id: str,
         "archived": meta.get("archived", False),
     })
     normalized["messages"] = messages
-    normalized["activities"] = _recent_rollout_activities(path)
+    normalized["activities"] = _recent_rollout_activities(path, thread_id)
     normalized["activeTurnId"] = latest_turn_id if status == "active" else ""
     normalized["hasMoreBefore"] = has_more_before
     normalized["updateMode"] = "older" if before_message_id else "latest"
     normalized["rolloutEvent"] = latest_task_event
-    normalized.update(_latest_rollout_settings(path))
+    normalized.update(_latest_rollout_settings(path, thread_id))
     return normalized
 
 
@@ -757,6 +1019,10 @@ class CodexAppServerClient:
         self.thread_locks: dict[str, asyncio.Lock] = {}
         self.thread_status: dict[str, str] = {}
         self.thread_metadata: dict[str, JsonObject] = {}
+        # Threads resumed by this one long-running App Server can be read from
+        # the native in-memory event source. Desktop-owned threads stay on the
+        # read-only rollout path to avoid stealing their writer.
+        self.subscribed_threads: set[str] = set()
         self.approval_requests: dict[str, tuple[int, str, JsonObject]] = {}
 
     async def start(self) -> None:
@@ -811,6 +1077,7 @@ class CodexAppServerClient:
                 future.set_exception(restart_error)
         self.pending.clear()
         self.approval_requests.clear()
+        self.subscribed_threads.clear()
 
     async def request(self, method: str, params: JsonObject | None = None,
                       timeout: float = 15) -> JsonObject:
@@ -881,7 +1148,7 @@ class CodexAppServerClient:
             self, threads: list[JsonObject]) -> None:
         """Resolve unknown/stale list states from the append-only rollout."""
         candidates: list[tuple[JsonObject, str]] = []
-        for thread in threads:
+        for index, thread in enumerate(threads):
             thread_id = str(thread.get("id", ""))
             if not thread_id:
                 continue
@@ -890,9 +1157,15 @@ class CodexAppServerClient:
                 # A terminal app-server list result is already authoritative
                 # and must replace an old phone/bridge-side active cache.
                 self.thread_status[thread_id] = listed_status
-            elif listed_status in ("active", "notLoaded") or \
-                    self.thread_status.get(thread_id) == "active":
+            elif listed_status == "active" or \
+                    self.thread_status.get(thread_id) == "active" or \
+                    (listed_status == "notLoaded" and
+                     index < SNAPSHOT_STATUS_RECONCILE_LIMIT):
                 candidates.append((thread, thread_id))
+            elif listed_status == "notLoaded":
+                # Older unloaded history is idle for list rendering. Its exact
+                # terminal state is recovered on demand when the user opens it.
+                self.thread_status.setdefault(thread_id, "idle")
         if not candidates:
             return
         details = await asyncio.gather(*(
@@ -916,6 +1189,15 @@ class CodexAppServerClient:
 
     async def thread_detail(self, thread_id: str, before_message_id: str = "",
                             limit: int = LOCAL_DETAIL_MESSAGE_LIMIT) -> JsonObject:
+        if thread_id in self.subscribed_threads:
+            try:
+                return await self.native_thread_detail(
+                    thread_id, before_message_id, limit)
+            except Exception:
+                # Process reconnects and App Server upgrades may temporarily
+                # lose the subscription. Durable rollout history remains the
+                # safe recovery source and never resumes a desktop writer.
+                self.subscribed_threads.discard(thread_id)
         local_detail = await asyncio.to_thread(
             read_rollout_thread_detail, thread_id, self.thread_metadata.get(thread_id),
             before_message_id, limit)
@@ -934,12 +1216,25 @@ class CodexAppServerClient:
         return self._page_thread_detail(
             self._normalize_thread_detail(thread), before_message_id, limit)
 
+    async def native_thread_detail(self, thread_id: str, before_message_id: str = "",
+                                   limit: int = LOCAL_DETAIL_MESSAGE_LIMIT) -> JsonObject:
+        """Read a thread already owned by this App Server without resuming it."""
+        response = await self.request(
+            "thread/read", {"threadId": thread_id, "includeTurns": True})
+        thread = response.get("thread")
+        if not isinstance(thread, dict):
+            raise RuntimeError("Codex 没有返回任务详情")
+        detail = self._normalize_thread_detail(thread)
+        self.subscribed_threads.add(thread_id)
+        return self._page_thread_detail(detail, before_message_id, limit)
+
     async def resume_thread_detail(self, thread_id: str) -> JsonObject:
         async with self._thread_lock(thread_id):
             response = await self.request("thread/resume", {"threadId": thread_id}, timeout=30)
             thread = response.get("thread")
             if not isinstance(thread, dict):
                 raise RuntimeError("Codex 没有返回恢复后的任务")
+            self.subscribed_threads.add(thread_id)
             return self._normalize_thread_detail(thread)
 
     def _normalize_thread_detail(self, thread: JsonObject) -> JsonObject:
@@ -964,16 +1259,9 @@ class CodexAppServerClient:
                     role, text, images = _item_content(item)
                     if role and (text.strip() or images):
                         timestamp = started_at if role == "user" else (completed_at or started_at)
-                        message_id_source = json.dumps({
-                            "threadId": str(thread.get("id", "")),
-                            "turnId": str(turn.get("id", "")),
-                            "role": role,
-                            "timestamp": timestamp,
-                            "index": len(messages),
-                            "text": text.strip(),
-                        }, ensure_ascii=False, sort_keys=True)
                         messages.append({
-                            "id": hashlib.sha1(message_id_source.encode("utf-8")).hexdigest()[:24],
+                            "id": _stable_message_id(
+                                item.get("id"), role, text, images, timestamp),
                             "role": role,
                             "text": text.strip(),
                             "images": images,
@@ -1013,7 +1301,8 @@ class CodexAppServerClient:
     async def send_message(self, thread_id: str, text: str, model: str = "",
                            effort: str = "", permission_mode: str = "default",
                            image_data_url: str = "", service_tier: str = "",
-                           allow_steer: bool = True) -> JsonObject:
+                           allow_steer: bool = True,
+                           client_user_message_id: str = "") -> JsonObject:
         # thread/list and thread/read can see persisted history without loading
         # it into this app-server process. turn/start only accepts a running or
         # resumed thread, so restore the selected history first.
@@ -1022,6 +1311,7 @@ class CodexAppServerClient:
             thread = resumed.get("thread")
             if not isinstance(thread, dict):
                 raise RuntimeError("Codex 没有返回恢复后的任务")
+            self.subscribed_threads.add(thread_id)
             detail = self._normalize_thread_detail(thread)
             input_items: list[JsonObject] = []
             if text:
@@ -1046,6 +1336,8 @@ class CodexAppServerClient:
             else:
                 result = await self.request("turn/start", {
                     "threadId": thread_id,
+                    **({"clientUserMessageId": client_user_message_id}
+                       if client_user_message_id else {}),
                     "input": input_items,
                     **settings,
                 }, timeout=30)
@@ -1054,7 +1346,8 @@ class CodexAppServerClient:
 
     async def create_thread(self, cwd: str, text: str, model: str = "",
                             effort: str = "", permission_mode: str = "default",
-                            service_tier: str = "", image_data_url: str = "") -> JsonObject:
+                            service_tier: str = "", image_data_url: str = "",
+                            client_user_message_id: str = "") -> JsonObject:
         settings = self._turn_settings(model, effort, permission_mode, service_tier)
         thread_settings: JsonObject = {
             "cwd": cwd,
@@ -1073,12 +1366,15 @@ class CodexAppServerClient:
             input_items.append({"type": "image", "url": image_data_url})
         await self.request("turn/start", {
             "threadId": thread_id,
+            **({"clientUserMessageId": client_user_message_id}
+               if client_user_message_id else {}),
             "input": input_items,
             **settings,
         }, timeout=30)
         normalized = normalize_thread(thread)
         normalized["cwd"] = cwd
         normalized["status"] = "active"
+        self.subscribed_threads.add(thread_id)
         self.thread_metadata[thread_id] = normalized
         self.thread_status[thread_id] = "active"
         return {"threadId": thread_id, "thread": normalized}
@@ -1165,6 +1461,7 @@ class CodexAppServerClient:
             # Older app-server builds may not expose unsubscribe. Stopping the
             # bridge-owned process still releases the thread safely.
             pass
+        self.subscribed_threads.discard(thread_id)
 
     async def _write(self, value: JsonObject) -> None:
         if not self.process or not self.process.stdin:
