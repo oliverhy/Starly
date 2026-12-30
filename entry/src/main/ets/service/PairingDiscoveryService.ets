@@ -19,6 +19,11 @@ export class DiscoveredComputer {
   }
 }
 
+export class LanPairingResult extends PairingConfig {
+  publicInvite: Record<string, Object> | null = null;
+  publicInviteKey: string = '';
+}
+
 class PairingDiscoveryService {
   async discover(): Promise<DiscoveredComputer[]> {
     const udp = socket.constructUDPSocketInstance();
@@ -75,7 +80,7 @@ class PairingDiscoveryService {
     }
   }
 
-  async pair(computer: DiscoveredComputer, code: string): Promise<PairingConfig> {
+  async pair(computer: DiscoveredComputer, code: string, lanPublicKey: string = ''): Promise<LanPairingResult> {
     const normalizedCode = code.replace(/\s/g, '');
     if (!/^\d{6}$/.test(normalizedCode)) {
       throw new Error('请输入电脑端显示的 6 位配对码');
@@ -83,10 +88,14 @@ class PairingDiscoveryService {
     const udp = socket.constructUDPSocketInstance();
     const nonce = this.createNonce();
     const decoder = new util.TextDecoder('utf-8');
-    let pairedConfig: PairingConfig | null = null;
+    let pairedConfig: LanPairingResult | null = null;
+    let invitePending = false;
     let pairingError: string = '';
     const onMessage = (info: socket.SocketMessageInfo): void => {
       try {
+        if (info.remoteInfo.address !== computer.host || info.remoteInfo.port !== computer.pairingPort) {
+          return;
+        }
         const text = decoder.decodeToString(new Uint8Array(info.message));
         const message = JSON.parse(text) as Record<string, Object>;
         if (Number(message['version'] ?? 0) !== PROTOCOL_VERSION ||
@@ -101,11 +110,20 @@ class PairingDiscoveryService {
         if (type !== 'starly_paired') {
           return;
         }
-        const config = new PairingConfig();
+        if (computer.deviceId.length > 0 && String(message['deviceId'] ?? '') !== computer.deviceId) {
+          return;
+        }
+        const config = new LanPairingResult();
         config.host = info.remoteInfo.address;
         config.port = this.validPort(Number(message['port'] ?? computer.port), computer.port);
         config.token = String(message['token'] ?? '');
         if (config.isComplete()) {
+          if (pairedConfig !== null && !invitePending) {
+            return;
+          }
+          config.publicInvite = (message['publicInvite'] as Record<string, Object>) ?? null;
+          config.publicInviteKey = String(message['publicInviteKey'] ?? '');
+          invitePending = lanPublicKey.length > 0 && message['publicInvitePending'] === true;
           pairedConfig = config;
         }
       } catch (_error) {
@@ -118,15 +136,16 @@ class PairingDiscoveryService {
         type: 'starly_pair',
         version: PROTOCOL_VERSION,
         nonce: nonce,
-        code: normalizedCode
+        code: normalizedCode,
+        lanPublicKey: lanPublicKey
       });
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      for (let attempt = 0; attempt < (invitePending ? 4 : 2); attempt += 1) {
         await udp.send({
           data: payload,
           address: { address: computer.host, port: computer.pairingPort, family: 1 }
         });
         await this.wait(PAIRING_WAIT_MS);
-        if (pairedConfig !== null || pairingError.length > 0) {
+        if ((pairedConfig !== null && !invitePending) || pairingError.length > 0) {
           break;
         }
       }

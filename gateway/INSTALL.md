@@ -72,6 +72,24 @@ journalctl -u starly-gateway -n 100 --no-pager
 curl https://starly.example.com/health
 ```
 
+`/health` 检查 Gateway 进程的事件循环及 SQLite 查询；它不检查设备在线、
+公网收发、证书自动续期是否正常，也不代表消息已经送达。旧版安装的 Nginx
+配置可能只返回固定的 `ok`，需要更新 Gateway 和配置后才有上述检查能力。
+
+需要备份时，在服务器上以 root 手动执行：
+
+```bash
+sudo /opt/starly-gateway/venv/bin/python /opt/starly-gateway/app/backup.py --output-dir /root/starly-backups
+```
+
+备份通过 SQLite 在线备份 API 复制一致性快照，并在归档前检查数据库完整性，
+无需停止 Gateway。归档还包含配对配置和离线密文，可能含设备凭据相关数据；
+文件权限为 `0600`，但**归档本身未加密**，请仅保存到可信位置，并自行加密异地备份。
+数据库与配对配置不是跨文件原子快照，备份期间应避免添加、撤销设备或修改配对配置。
+此命令不会自动安排定时备份或清理旧文件。恢复前需停止 Gateway，先另存完整现有数据目录，
+在新的空目录中从可信备份恢复 `gateway.sqlite3` 和 `pairings.json`（不要混入旧的 WAL/SHM 文件），
+确认文件权限及配置路径后启动服务。
+
 手动验证续期流程：
 
 ```bash

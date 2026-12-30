@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; style-src 'unsafe-inline'">
+<title>Starly read-only data channel</title>
+<script>
+(() => {
+  'use strict';
+  let peer = null;
+  let channel = null;
+  let active = '';
+  const emit = (type, sessionId, data = '') => {
+    if (window.StarlyRtcNative) window.StarlyRtcNative.emit(JSON.stringify({type, sessionId, data}));
+  };
+  const stop = () => {
+    const old = peer;
+    active = '';
+    channel = null;
+    peer = null;
+    if (old) old.close();
+  };
+  const start = async (sessionId, iceServers) => {
+    stop();
+    if (!/^[a-f0-9]{32}$/.test(sessionId)) return false;
+    active = sessionId;
+    try {
+      const current = new RTCPeerConnection({iceServers: Array.isArray(iceServers) ? iceServers : []});
+      peer = current;
+      const dataChannel = current.createDataChannel('starly-read-v1', {ordered: true});
+      channel = dataChannel;
+      dataChannel.onopen = () => { if (active === sessionId) emit('open', sessionId); };
+      dataChannel.onclose = () => { if (active === sessionId) emit('close', sessionId); };
+      dataChannel.onerror = () => { if (active === sessionId) emit('close', sessionId); };
+      dataChannel.onmessage = event => {
+        if (active !== sessionId || typeof event.data !== 'string' || event.data.length > 16384) return;
+        emit('fragment', sessionId, event.data);
+      };
+      await current.setLocalDescription(await current.createOffer());
+      if (current.iceGatheringState !== 'complete') await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('ICE timeout')), 10000);
+        current.onicegatheringstatechange = () => {
+          if (current.iceGatheringState === 'complete') { clearTimeout(timeout); resolve(); }
+        };
+      });
+      if (active !== sessionId) return false;
+      emit('offer', sessionId, JSON.stringify(current.localDescription));
+      return true;
+    } catch (_error) {
+      if (active === sessionId) emit('close', sessionId);
+      stop();
+      return false;
+    }
+  };
+  const answer = async (sessionId, description) => {
+    if (sessionId !== active || !peer || !description || description.type !== 'answer') return false;
+    try { await peer.setRemoteDescription(description); return true; }
+    catch (_error) { emit('close', sessionId); stop(); return false; }
+  };
+  const send = (sessionId, value) => {
+    if (sessionId !== active || !channel || channel.readyState !== 'open' || typeof value !== 'string' ||
+        value.length > 16384 || channel.bufferedAmount > 262144) return false;
+    channel.send(value);
+    return true;
+  };
+  window.StarlyRtc = Object.freeze({start, answer, send, stop});
+})();
+</script>

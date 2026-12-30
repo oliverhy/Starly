@@ -5,6 +5,8 @@
   "main": "",
   "author": "",
   "license": "",
-  "dependencies": {}
+  "dependencies": {
+    "libstarly_core.so": "file:./src/main/cpp/types/libstarly_core"
+  }
 }
 

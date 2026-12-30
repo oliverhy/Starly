@@ -1,0 +1,162 @@
+import { webSocket } from '@kit.NetworkKit';
+import { FrameCallback, UIContext } from '@kit.ArkUI';
+import { systemDateTime } from '@kit.BasicServicesKit';
+import { PairingConfig } from '../model/PairingConfig';
+
+class NextFrame extends FrameCallback {
+  private finish: () => void;
+  constructor(finish: () => void) { super(); this.finish = finish; }
+  onFrame(_n: number): void { this.finish(); }
+  onIdle(_n: number): void {}
+}
+
+class Sample {
+  name: string;
+  t: number;
+  v: number;
+  id: string;
+  constructor(name: string, t: number, v: number = 0, id: string = '') {
+    this.name = name;
+    this.t = t;
+    this.v = v;
+    this.id = id;
+  }
+}
+
+// All timings are from this phone's monotonic clock. No telemetry is persisted
+// on the phone. Control is a separate, short-lived loopback socket.
+class UsbMeter {
+  readonly thread: string = '00000000-0000-4000-8000-000000000001';
+  control: number = 0;
+  ticket: string = '';
+  boot: number = 0;
+  private channel?: webSocket.WebSocket;
+  private port: number = 0;
+  private frames?: UIContext;
+  private marks: Sample[] = [];
+  private ready: boolean = false;
+  private opened: boolean = false;
+  private first: boolean = false;
+  private newest: boolean = false;
+  private lastBlock: number = 0;
+  private frameQueued: boolean = false;
+  private lastSlice: string = '';
+  private page: number = 0;
+  private requests: Map<string, number> = new Map<string, number>();
+  now(): number { return systemDateTime.getUptime(systemDateTime.TimeType.ACTIVE, true) / 1000000; }
+  allowed(port: number): boolean { return Number.isInteger(port) && port >= 40000 && port < 60000; }
+  accepts(config: PairingConfig, transport: string): boolean {
+    return transport === 'lan' && this.allowed(this.port) && config.host === '127.0.0.1' &&
+      config.mode === 'lan' && config.port === this.port && !config.hasGateway() &&
+      /^[a-f0-9]{64}$/.test(config.token) && config.deviceId === '';
+  }
+
+  next(callback: () => void): void { this.frames?.postFrameCallback(new NextFrame(callback)); }
+  mark(name: string, v: number = 0, id: string = ''): void {
+    if (this.marks.length < 12000) this.marks.push(new Sample(name, this.now(), v, id));
+  }
+  emit(name: string, v: number = 0, id: string = ''): void {
+    this.channel?.send(JSON.stringify(new Sample(name, this.now(), v, id))).catch((): boolean => false);
+  }
+  close(): void {
+    this.channel?.close().catch((): boolean => false);
+    this.channel = undefined;
+    this.port = 0;
+    this.ticket = '';
+  }
+
+  setup(ctx: UIContext, connect: (c: PairingConfig) => void, action: (s: string) => void): void {
+    this.frames = ctx;
+    if (!this.allowed(this.control) || !/^[a-f0-9]{32}$/.test(this.ticket)) return;
+    const channel = webSocket.createWebSocket();
+    this.channel = channel;
+    this.marks.push(new Sample('boot', this.boot));
+    this.mark('init');
+    channel.on('open', (error, _value): void => { if (!error) this.emit('control'); });
+    channel.on('error', (_error): void => {});
+    channel.on('message', (error, value): void => {
+      if (error || typeof value !== 'string' || value.length > 128) return;
+      if (!this.port) {
+        const parts = value.split(':');
+        if (parts.length !== 2 || !this.allowed(Number(parts[0])) || !/^[a-f0-9]{64}$/.test(parts[1])) return;
+        this.port = Number(parts[0]);
+        const c = new PairingConfig();
+        c.host = '127.0.0.1';
+        c.port = this.port;
+        c.token = parts[1];
+        this.mark('dial');
+        connect(c);
+      } else if (value === 'dump') {
+        const data = this.marks;
+        this.marks = [];
+        channel.send(JSON.stringify(data)).catch((): boolean => false);
+      } else {
+        action(value);
+      }
+    });
+    channel.connect('ws://127.0.0.1:' + this.control + '/' + this.ticket).catch((): boolean => false);
+  }
+  onList(): void {
+    if (this.ready) return;
+    this.ready = true;
+    this.mark('list');
+    this.emit('list');
+  }
+  opening(): void {
+    this.opened = true;
+    this.mark('open');
+  }
+  visible(id: string): void {
+    if (!this.opened) return;
+    if (!this.first) {
+      this.first = true;
+      this.mark('first', 0, id);
+    }
+    if (id === 'a5499' && !this.newest) {
+      this.newest = true;
+      this.mark('latest');
+      this.emit('latest');
+    }
+    if (id === 'unit' || id === 'burst') this.mark('stream-visible', 0, id);
+  }
+  reading(id: string, before: string): void {
+    const page = before ? ++this.page : 0;
+    this.requests.set(id, page);
+    this.mark('request', page);
+  }
+  applied(id: string): void {
+    const page = this.requests.get(id) ?? -1;
+    this.requests.delete(id);
+    this.mark('applied', page);
+    this.next((): void => this.mark('layout', page));
+  }
+  packet(packet: Record<string, Object>): void {
+    if (packet['type'] !== 'codex_thread') return;
+    const id = String(packet['id'] ?? '');
+    if (id) {
+      this.mark('received', this.requests.get(id) ?? -1);
+      return;
+    }
+    const thread = packet['thread'] as Record<string, Object>;
+    const rows = thread['messages'] as Record<string, Object>[];
+    if (rows && rows.length) {
+      const m = rows[rows.length - 1];
+      this.mark('stream-rx',String(m['text'] ?? '').length, String(m['id'] ?? ''));
+    }
+  }
+  // Triggered in the real Markdown component after constructing its block model.
+  block(s: string): void {
+    if ((!s.startsWith('常速') && !s.startsWith('密集')) || s === this.lastSlice) return;
+    const id = s.startsWith('常速') ? 'unit' : 'burst';
+    this.lastSlice = s;
+    this.lastBlock = s.length;
+    this.mark('blocks',this.lastBlock,id);
+    if (this.frameQueued) return;
+    this.frameQueued = true;
+    this.next((): void => {
+      this.frameQueued = false;
+      this.mark('frame', this.lastBlock, id);
+    });
+  }
+}
+export default new UsbMeter();

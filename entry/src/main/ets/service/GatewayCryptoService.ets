@@ -13,10 +13,28 @@ export class EncryptedGatewayPayload {
   tag: string = '';
 }
 
+class CachedGatewayKey {
+  pairingId: string = '';
+  deviceId: string = '';
+  ownPublicKey: string = '';
+  ownPrivateKey: string = '';
+  peerPublicKey: string = '';
+  key: Uint8Array = new Uint8Array(0);
+}
+
 class GatewayCryptoService {
   private encoder: util.TextEncoder = new util.TextEncoder();
   private decoder: util.TextDecoder = new util.TextDecoder('utf-8');
   private base64: util.Base64Helper = new util.Base64Helper();
+  // Derived keys are kept in memory only and are revalidated against the
+  // current local identity and the pinned peer key on every lookup.
+  private peerKeyCache: Map<string, CachedGatewayKey> = new Map<string, CachedGatewayKey>();
+  private keyCacheEpoch: number = 0;
+
+  clearKeyCache(): void {
+    this.keyCacheEpoch += 1;
+    this.peerKeyCache.clear();
+  }
 
   async ensureIdentity(config: PairingConfig): Promise<void> {
     if (config.gatewayPrivateKey.length > 0 && config.gatewayPublicKey.length > 0) {
@@ -29,19 +47,43 @@ class GatewayCryptoService {
 
   updatePeerPublicKey(config: PairingConfig, deviceId: string, publicKey: string): void {
     if (deviceId.length > 0 && publicKey.length > 0) {
+      const previous = config.gatewayPeerPublicKeys[deviceId] ?? '';
+      const verified = config.gatewayVerifiedPeerKeys[deviceId] ?? '';
+      if (verified.length > 0 && verified !== publicKey) {
+        throw new Error('设备公钥已改变，请核对设备并重新配对');
+      }
+      if (previous.length > 0 && previous !== publicKey) {
+        throw new Error('设备公钥已改变，请核对设备并重新配对');
+      }
       config.gatewayPeerPublicKeys[deviceId] = publicKey;
     }
+  }
+
+  async deviceKeyFingerprint(publicKey: string): Promise<string> {
+    const raw = this.base64.decodeSync(publicKey);
+    // Reject malformed or non-X25519 keys before showing a fingerprint.
+    await cryptoFramework.createAsyKeyGenerator('X25519').convertKey({ data: raw }, null);
+    const digest = cryptoFramework.createMd('SHA256');
+    await digest.update({ data: raw });
+    const bytes = (await digest.digest()).data;
+    let text = '';
+    for (let i = 0; i < 8; i++) {
+      if (i > 0 && i % 2 === 0) text += ' ';
+      text += bytes[i].toString(16).padStart(2, '0').toUpperCase();
+    }
+    return text;
   }
 
   async encrypt(payload: Object, config: PairingConfig,
     targetDeviceId: string): Promise<EncryptedGatewayPayload> {
     const key = await this.deriveKey(config, targetDeviceId);
     config.gatewaySendCounter += 1;
+    const counter = config.gatewaySendCounter;
     const timestamp = Math.floor(Date.now() / 1000);
     const random = cryptoFramework.createRandom();
     const nonce = (await random.generateRandom(12)).data;
     const aad = this.encode(this.aad(config.pairingId, config.deviceId,
-      config.gatewaySendCounter, timestamp));
+      counter, timestamp));
     const params: cryptoFramework.GcmParamsSpec = {
       algName: 'GcmParamsSpec',
       iv: { data: nonce },
@@ -59,7 +101,7 @@ class GatewayCryptoService {
     const result = new EncryptedGatewayPayload();
     result.version = 2;
     result.senderDeviceId = config.deviceId;
-    result.counter = config.gatewaySendCounter;
+    result.counter = counter;
     result.timestamp = timestamp;
     result.nonce = this.base64.encodeToStringSync(nonce);
     result.ciphertext = this.base64.encodeToStringSync(sealed.slice(0, sealed.length - 16));
@@ -110,8 +152,25 @@ class GatewayCryptoService {
     await this.ensureIdentity(config);
     const peerPublicKey = config.gatewayPeerPublicKeys[peerDeviceId] ?? '';
     if (peerPublicKey.length === 0) {
+      this.peerKeyCache.delete(peerDeviceId);
       throw new Error(`缺少设备 ${peerDeviceId} 的 X25519 公钥`);
     }
+    const verified = config.gatewayVerifiedPeerKeys[peerDeviceId] ?? '';
+    if (verified.length > 0 && verified !== peerPublicKey) {
+      this.peerKeyCache.delete(peerDeviceId);
+      throw new Error('设备公钥已改变，请核对设备并重新配对');
+    }
+    const cached = this.peerKeyCache.get(peerDeviceId);
+    if (cached !== undefined && cached.pairingId === config.pairingId &&
+      cached.deviceId === config.deviceId && cached.ownPublicKey === config.gatewayPublicKey &&
+      cached.ownPrivateKey === config.gatewayPrivateKey && cached.peerPublicKey === peerPublicKey) {
+      return cached.key;
+    }
+    const epoch = this.keyCacheEpoch;
+    const pairingId = config.pairingId;
+    const deviceId = config.deviceId;
+    const ownPublicKey = config.gatewayPublicKey;
+    const ownPrivateKey = config.gatewayPrivateKey;
     const generator = cryptoFramework.createAsyKeyGenerator('X25519');
     const ownPair = await generator.convertKey(
       { data: this.base64.decodeSync(config.gatewayPublicKey) },
@@ -120,13 +179,33 @@ class GatewayCryptoService {
       { data: this.base64.decodeSync(peerPublicKey) }, null);
     const agreement = cryptoFramework.createKeyAgreement('X25519');
     const shared = (await agreement.generateSecret(ownPair.priKey, peerPair.pubKey)).data;
-    const prefix = this.encode(`starly-e2ee-v2\u0000${config.pairingId}\u0000`);
+    const prefix = this.encode(`starly-e2ee-v2\u0000${pairingId}\u0000`);
     const material = new Uint8Array(prefix.length + shared.length);
     material.set(prefix, 0);
     material.set(shared, prefix.length);
     const md = cryptoFramework.createMd('SHA256');
     await md.update({ data: material });
-    return (await md.digest()).data;
+    const derived = (await md.digest()).data;
+    if (epoch !== this.keyCacheEpoch || config.pairingId !== pairingId || config.deviceId !== deviceId ||
+      config.gatewayPublicKey !== ownPublicKey || config.gatewayPrivateKey !== ownPrivateKey ||
+      (config.gatewayPeerPublicKeys[peerDeviceId] ?? '') !== peerPublicKey ||
+      ((config.gatewayVerifiedPeerKeys[peerDeviceId] ?? '').length > 0 &&
+        config.gatewayVerifiedPeerKeys[peerDeviceId] !== peerPublicKey)) {
+      throw new Error('设备身份已变化，请重新连接');
+    }
+    const entry = new CachedGatewayKey();
+    entry.pairingId = pairingId;
+    entry.deviceId = deviceId;
+    entry.ownPublicKey = ownPublicKey;
+    entry.ownPrivateKey = ownPrivateKey;
+    entry.peerPublicKey = peerPublicKey;
+    entry.key = derived;
+    if (this.peerKeyCache.size >= 64 && !this.peerKeyCache.has(peerDeviceId)) {
+      const oldest = this.peerKeyCache.keys().next().value as string | undefined;
+      if (oldest !== undefined) this.peerKeyCache.delete(oldest);
+    }
+    this.peerKeyCache.set(peerDeviceId, entry);
+    return derived;
   }
 
   private aad(pairingId: string, sender: string, counter: number, timestamp: number): string {

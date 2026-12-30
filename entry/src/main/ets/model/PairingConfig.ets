@@ -15,6 +15,8 @@ export class PairingConfig {
   gatewayPrivateKey: string = '';
   gatewayPublicKey: string = '';
   gatewayPeerPublicKeys: Record<string, string> = {};
+  // Only keys confirmed by comparing both endpoints' fingerprints belong here.
+  gatewayVerifiedPeerKeys: Record<string, string> = {};
   gatewaySessionToken: string = '';
   gatewayDeviceCredential: string = '';
 

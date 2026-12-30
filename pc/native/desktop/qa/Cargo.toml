@@ -1,0 +1,30 @@
+[package]
+name = "starly-acceptance"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+reader = []
+harness = ["dep:starly_harness", "tokio/io-std"]
+wire = ["dep:starly_host", "tokio/io-std"]
+pipe = ["tokio/io-std", "dep:futures-util", "dep:tokio-tungstenite"]
+
+[dependencies]
+starly_harness = { path = "../harness", optional = true }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"], optional = true }
+starly_host = { path = "../host", features = ["qa"], optional = true }
+starly_net = { path = "../network" }
+starly_engine = { path = "../engine" }
+starly_sync = { path = "../sync" }
+tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros", "time", "io-util", "net"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+getrandom = "0.2"
+tempfile = "3"
+
+[profile.dev]
+debug = 0

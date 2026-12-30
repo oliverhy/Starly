@@ -7,11 +7,15 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
 import urllib.parse
+from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +26,18 @@ PROTOCOL_VERSION = 1
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8780
 DEFAULT_MESSAGE_TTL_SECONDS = 24 * 60 * 60
+EXPIRY_BATCH_ROWS = 8
+EXPIRY_CHECK_SECONDS = 10.0
 DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+REPLAY_PAGE_ROWS = 64
+REPLAY_PAGE_CHARS = 512 * 1024
 AUTH_TIMEOUT_SECONDS = 10
 MAX_CONNECTIONS_PER_DEVICE = 2
+RATE_MESSAGE_BURST = 120.0
+RATE_MESSAGES_PER_SECOND = 6.0
+RATE_BYTE_BURST = 32 * 1024 * 1024.0
+RATE_BYTES_PER_SECOND = 4 * 1024 * 1024.0
+RATE_MAX_QUEUE_SECONDS = 5.0
 SESSION_TTL_SECONDS = 60 * 60
 PAIRING_TTL_SECONDS = 2 * 60
 PAIRING_MAX_ATTEMPTS = 5
@@ -32,6 +45,97 @@ PAIRING_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 
 JsonObject = dict[str, Any]
+
+
+class TurnCredentialIssuer:
+    """Issue coturn REST credentials only to currently authenticated devices."""
+
+    def __init__(self, secret: bytes, urls: list[str], ttl: int = 600) -> None:
+        pattern = re.compile(r"^(stun|turn|turns):[A-Za-z0-9.-]+:(\d{1,5})(?:\?transport=(udp|tcp))?$")
+        if len(secret) < 32 or len(secret) > 4096 or not 1 <= len(urls) <= 4 or not 300 <= ttl <= 3600:
+            raise ValueError("invalid TURN configuration")
+        for url in urls:
+            match = pattern.fullmatch(url)
+            if (not match or not 1 <= int(match.group(2)) <= 65535 or
+                    (match.group(1) == "stun" and match.group(3) is not None) or
+                    (match.group(1) == "turns" and match.group(3) == "udp")):
+                raise ValueError("invalid TURN URL")
+        self.secret = secret
+        self.urls = list(urls)
+        self.ttl = ttl
+
+    def issue(self, pairing_id: str, device_id: str, role: str, now: int | None = None) -> JsonObject:
+        if not pairing_id or not device_id or role not in ("phone", "bridge"):
+            raise ValueError("invalid TURN device")
+        expiry = (int(time.time()) if now is None else now) + self.ttl
+        identity = hashlib.sha256(f"{pairing_id}\0{role}\0{device_id}".encode()).hexdigest()[:24]
+        username = f"{expiry}:{identity}"
+        credential = base64.b64encode(hmac.new(self.secret, username.encode(), hashlib.sha1).digest()).decode()
+        return {"type": "gateway_turn_credentials", "expiresAt": expiry,
+                "iceServers": [{"urls": self.urls, "username": username, "credential": credential}]}
+
+
+def load_turn_issuer() -> TurnCredentialIssuer | None:
+    path = os.environ.get("STARLY_TURN_SECRET_FILE", "").strip()
+    urls = [value.strip() for value in os.environ.get("STARLY_TURN_URLS", "").split(",") if value.strip()]
+    if not path and not urls:
+        return None
+    if not path or not urls:
+        raise ValueError("TURN secret file and URLs must both be configured")
+    return TurnCredentialIssuer(Path(path).read_bytes().strip(), urls)
+
+
+@dataclass
+class RateBucket:
+    message_tokens: float
+    byte_tokens: float
+    updated_at: float
+
+
+class GatewayRateLimiter:
+    """Per authenticated device: bounded burst, sustained rate and bytes.
+
+    Reserve before awaiting, so concurrent sessions for one device cannot
+    each obtain the full budget. Small waits apply backpressure in arrival
+    order; long waits are rejected and the socket is closed to avoid reordering.
+    """
+
+    def __init__(self, message_burst: float = RATE_MESSAGE_BURST,
+                 messages_per_second: float = RATE_MESSAGES_PER_SECOND,
+                 byte_burst: float = RATE_BYTE_BURST,
+                 bytes_per_second: float = RATE_BYTES_PER_SECOND,
+                 max_queue_seconds: float = RATE_MAX_QUEUE_SECONDS) -> None:
+        self.message_burst = message_burst
+        self.messages_per_second = messages_per_second
+        self.byte_burst = byte_burst
+        self.bytes_per_second = bytes_per_second
+        self.max_queue_seconds = max_queue_seconds
+        self.buckets: dict[tuple[str, str], RateBucket] = {}
+
+    def reserve(self, pairing_id: str, device_id: str, size: int,
+                now: float | None = None) -> float:
+        now = time.monotonic() if now is None else now
+        key = (pairing_id, device_id)
+        bucket = self.buckets.get(key)
+        if bucket is None:
+            if len(self.buckets) >= 4096:
+                # Authenticated devices only; bounded memory under churn.
+                oldest = min(self.buckets, key=lambda item: self.buckets[item].updated_at)
+                self.buckets.pop(oldest, None)
+            bucket = RateBucket(self.message_burst, self.byte_burst, now)
+            self.buckets[key] = bucket
+        elapsed = max(0.0, now - bucket.updated_at)
+        messages = min(self.message_burst, bucket.message_tokens + elapsed * self.messages_per_second)
+        byte_tokens = min(self.byte_burst, bucket.byte_tokens + elapsed * self.bytes_per_second)
+        next_messages = messages - 1.0
+        next_bytes = byte_tokens - max(0, size)
+        delay = max(0.0, -next_messages / self.messages_per_second,
+                    -next_bytes / self.bytes_per_second)
+        if delay <= self.max_queue_seconds:
+            bucket.message_tokens = next_messages
+            bucket.byte_tokens = next_bytes
+            bucket.updated_at = now
+        return delay
 
 
 def _now() -> int:
@@ -157,6 +261,13 @@ class GatewayStore:
             """CREATE UNIQUE INDEX IF NOT EXISTS messages_client_dedup
                ON messages(pairing_id, source_device_id, client_message_id)
                WHERE client_message_id<>''""")
+        # Install after upgrading target_device_id, including on pre-target stores.
+        # Keep new indexes narrow: payloads can be hundreds of KiB per frame.
+        self.connection.execute(
+            """CREATE INDEX IF NOT EXISTS messages_recipient
+               ON messages(pairing_id, target_role, target_device_id, seq)""")
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS messages_expiry ON messages(expires_at)")
         # Databases upgraded from an earlier release may already contain an
         # enrolled PC. Mark its bootstrap as consumed so revoking that PC never
         # re-enables the original server Token.
@@ -203,13 +314,15 @@ class GatewayStore:
     def enqueue(self, pairing_id: str, source_device_id: str,
                 target_role: str, payload: JsonObject,
                 client_message_id: str = "", target_device_id: str = "") -> tuple[int, bool]:
-        self.cleanup()
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             if client_message_id:
+                # SQLite cannot infer the partial-index predicate from a
+                # non-empty Python parameter. Keep it explicit in this query.
                 existing = self.connection.execute(
                     """SELECT seq FROM messages
-                       WHERE pairing_id=? AND source_device_id=? AND client_message_id=?""",
+                       WHERE pairing_id=? AND source_device_id=?
+                         AND client_message_id<>'' AND client_message_id=?""",
                     (pairing_id, source_device_id, client_message_id),
                 ).fetchone()
                 if existing:
@@ -256,24 +369,52 @@ class GatewayStore:
 
     def replay(self, pairing_id: str, target_role: str, target_device_id: str,
                after_seq: int) -> list[JsonObject]:
-        self.cleanup()
-        rows = self.connection.execute(
-            """
-            SELECT seq, source_device_id, payload, created_at
-            FROM messages
-            WHERE pairing_id=? AND target_role=?
-              AND (target_device_id='' OR target_device_id=?)
-              AND seq>? AND expires_at>?
-            ORDER BY seq ASC
-            """,
-            (pairing_id, target_role, target_device_id, max(0, after_seq), _now()),
-        ).fetchall()
-        return [{
-            "seq": int(row["seq"]),
-            "sourceDeviceId": str(row["source_device_id"]),
-            "payload": json.loads(str(row["payload"])),
-            "createdAt": int(row["created_at"]),
-        } for row in rows]
+        return list(self.iter_replay(pairing_id, target_role, target_device_id, after_seq))
+
+    def iter_replay(self, pairing_id: str, target_role: str, target_device_id: str,
+                    after_seq: int) -> Iterator[JsonObject]:
+        """Page through a fixed backlog without holding a DB cursor across socket sends."""
+        # Newer messages already have a live delivery queued on delivery_lock.
+        # Do not chase a fast sender forever, or allow it to overtake the tail.
+        end = self.connection.execute(
+            "SELECT MAX(seq) FROM messages WHERE pairing_id=? AND target_role=?",
+            (pairing_id, target_role)).fetchone()[0]
+        after = max(0, after_seq)
+        while end is not None and after < end:
+            page = []
+            chars = 0
+            # Merge two disjoint ordered index ranges. An OR on target used to
+            # walk (and fetch) other phones' rows to find the next page.
+            with closing(self.connection.execute(
+                """SELECT seq, source_device_id, payload, created_at, expires_at
+                   FROM messages WHERE pairing_id=:pair AND target_role=:role AND target_device_id=''
+                     AND seq>:after AND seq<=:end AND expires_at>:now
+                   UNION ALL
+                   SELECT seq, source_device_id, payload, created_at, expires_at
+                   FROM messages WHERE pairing_id=:pair AND target_role=:role AND target_device_id=:device
+                     AND :device<>'' AND seq>:after AND seq<=:end AND expires_at>:now
+                   ORDER BY seq LIMIT :limit""",
+                {"pair": pairing_id, "role": target_role, "device": target_device_id,
+                 "after": after, "end": end, "now": _now(), "limit": REPLAY_PAGE_ROWS},
+            )) as cursor:
+                for row in cursor:
+                    page.append(row)
+                    chars += len(row["payload"])
+                    # Always accept at least one complete (possibly large) envelope.
+                    if chars >= REPLAY_PAGE_CHARS:
+                        break
+            if not page:
+                return
+            for row in page:
+                after = int(row["seq"])
+                if row["expires_at"] <= _now():
+                    continue
+                yield {
+                    "seq": after,
+                    "sourceDeviceId": str(row["source_device_id"]),
+                    "payload": json.loads(row["payload"]),
+                    "createdAt": int(row["created_at"]),
+                }
 
     def devices(self, pairing_id: str, role: str) -> list[JsonObject]:
         rows = self.connection.execute(
@@ -379,9 +520,17 @@ class GatewayStore:
         self.connection.commit()
         return cursor.rowcount > 0
 
-    def cleanup(self) -> None:
-        self.connection.execute("DELETE FROM messages WHERE expires_at<=?", (_now(),))
-        self.connection.commit()
+
+def expire_batch(path: Path) -> int:
+    """One short transaction on a worker-owned connection, never the live socket loop."""
+    # Don't create a fresh DB if a mount disappears. An unindexed fallback
+    # would scan every large envelope, even if nothing expired.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0.05)) as db, db:
+        return db.execute(
+            """DELETE FROM messages WHERE rowid IN (
+                 SELECT rowid FROM messages INDEXED BY messages_expiry
+                 WHERE expires_at<=? ORDER BY expires_at LIMIT ?
+               )""", (_now(), EXPIRY_BATCH_ROWS)).rowcount
 
 
 @dataclass(eq=False)
@@ -393,6 +542,13 @@ class ClientSession:
     last_acked_seq: int
     public_key: str = ""
     action_times: list[float] = field(default_factory=list)
+    delivery_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    live: bool = False
+    delivered_seq: int = 0
+    stop_receiving: bool = False
+    sender: asyncio.Task | None = None
+    next_delivery: JsonObject | None = None
+    queued_through: int = 0
 
 
 @dataclass
@@ -404,6 +560,7 @@ class PublicPairingSession:
     secret_hash: str
     code: str
     expires_at: int
+    protocol: int = 1
     attempts: int = 0
     request_id: str = ""
     phone_device_id: str = ""
@@ -411,14 +568,19 @@ class PublicPairingSession:
     phone_name: str = ""
     verification_code: str = ""
     phone_connection: websockets.ServerConnection | None = None
+    lan_request_id: str = ""
+    lan_public_key: str = ""
 
 
 class StarlyGateway:
     def __init__(self, pairings: dict[str, str], store: GatewayStore,
-                 max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES) -> None:
+                 max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
+                 turn_issuer: TurnCredentialIssuer | None = None) -> None:
         self.pairings = pairings
         self.store = store
         self.max_message_bytes = max_message_bytes
+        self.turn_issuer = turn_issuer
+        self.rate_limiter = GatewayRateLimiter()
         self.sessions: set[ClientSession] = set()
         self.lock = asyncio.Lock()
         self.session_secret = secrets.token_bytes(32)
@@ -498,39 +660,67 @@ class StarlyGateway:
                 same_device = [item for item in self.sessions
                                if item.pairing_id == session.pairing_id and
                                item.device_id == session.device_id]
-                if len(same_device) >= MAX_CONNECTIONS_PER_DEVICE:
-                    await connection.close(code=4008, reason="too many device connections")
-                    return
-                self.sessions.add(session)
+                full = len(same_device) >= MAX_CONNECTIONS_PER_DEVICE
+                if not full:
+                    self.sessions.add(session)
                 peer_role = "bridge" if session.role == "phone" else "phone"
                 peer_devices = sorted({item.device_id for item in self.sessions
                                        if item.pairing_id == session.pairing_id and
                                        item.role == peer_role})
-            await self._send_json(connection, {
-                "type": "gateway_ready",
-                "protocol": PROTOCOL_VERSION,
-                "pairingId": session.pairing_id,
-                "deviceId": session.device_id,
-                "lastAckedSeq": session.last_acked_seq,
-                "peerOnline": len(peer_devices) > 0,
-                "peerDevices": peer_devices,
-                "knownPeerDevices": self.store.devices(session.pairing_id, peer_role),
-                "sessionToken": self._issue_session_token(
-                    session.pairing_id, session.device_id, session.role),
-                "sessionExpiresIn": SESSION_TTL_SECONDS,
-                "deviceCredential": getattr(session, "new_device_credential", ""),
-            })
+            if full:
+                # Never hold the shared routing lock during a close handshake.
+                await connection.close(code=4008, reason="too many device connections")
+                return
+            # No await between registration and taking this socket's lock.
+            # A new live sequence must not overtake ready or the replay backlog:
+            # clients legitimately ignore every sequence <= their high-water mark.
+            async with session.delivery_lock:
+                await self._send_json(connection, {
+                    "type": "gateway_ready",
+                    "protocol": PROTOCOL_VERSION,
+                    "pairingId": session.pairing_id,
+                    "deviceId": session.device_id,
+                    "lastAckedSeq": session.last_acked_seq,
+                    "peerOnline": len(peer_devices) > 0,
+                    "turnEnabled": self.turn_issuer is not None,
+                    "lanPairingInvite": session.role == "bridge",
+                    "orderedSendWindow": 5 if session.role == "bridge" else 1,
+                    "peerDevices": peer_devices,
+                    "knownPeerDevices": self.store.devices(session.pairing_id, peer_role),
+                    "sessionToken": self._issue_session_token(
+                        session.pairing_id, session.device_id, session.role),
+                    "sessionExpiresIn": SESSION_TTL_SECONDS,
+                    "deviceCredential": getattr(session, "new_device_credential", ""),
+                })
+                session.delivered_seq = session.last_acked_seq
+                await self._replay(session)
+                session.live = True
             await self._broadcast_presence(session, True)
-            await self._replay(session)
             async for message in connection:
                 await self._handle_message(session, message)
+                # A closed WebSocket may still yield already buffered frames.
+                # Never accept a later encrypted counter after rejecting a gap.
+                if session.stop_receiving:
+                    break
         except (asyncio.TimeoutError, websockets.ConnectionClosed):
             pass
         finally:
             if session is not None:
+                session.live = False
                 async with self.lock:
+                    registered = session in self.sessions
                     self.sessions.discard(session)
-                await self._broadcast_presence(session, False)
+                    # A replacement may have joined before this old socket
+                    # finished closing. A rejected socket was never online.
+                    went_offline = registered and not any(
+                        item.pairing_id == session.pairing_id and item.role == session.role and
+                        item.device_id == session.device_id for item in self.sessions)
+                if session.sender is not None:
+                    sender = session.sender
+                    sender.cancel()
+                    await asyncio.gather(sender, return_exceptions=True)
+                if went_offline:
+                    await self._broadcast_presence(session, False)
 
     async def _authenticate(self, connection: websockets.ServerConnection,
                             raw: str | bytes) -> ClientSession | None:
@@ -564,12 +754,11 @@ class StarlyGateway:
         valid_legacy = bool(expected_hash and token and hmac.compare_digest(
             _token_hash(token), expected_hash))
         device_exists = self.store.device_exists(pairing_id, device_id, role)
+        has_device_credential = self.store.has_device_credential(pairing_id, device_id, role)
         # The server token is a one-time PC bootstrap credential. Phones must
         # use the short-lived public pairing flow. Legacy known devices may use
         # it once only to migrate to a device-specific credential.
-        needs_credential_migration = (device_exists and
-                                      not self.store.has_device_credential(
-                                          pairing_id, device_id, role))
+        needs_credential_migration = device_exists and not has_device_credential
         bootstrap_available = (role == "bridge" and
                                not self.store.bootstrap_claimed(pairing_id, "bridge") and
                                not self.store.has_role(pairing_id, "bridge"))
@@ -597,13 +786,24 @@ class StarlyGateway:
         if bootstrap_available and legacy_allowed:
             self.store.claim_bootstrap(pairing_id, role, device_id)
         session = ClientSession(connection, pairing_id, device_id, role, remembered, public_key)
-        if legacy_allowed or (valid_session and not device_credential):
+        # A missing field in the handshake does not mean the device has no
+        # enrolled credential. Reissuing it here would invalidate a valid
+        # credential before the client has even received the new one.
+        if not has_device_credential and (legacy_allowed or valid_session):
             setattr(session, "new_device_credential", self.store.issue_device_credential(
                 pairing_id, device_id, role))
         return session
 
     async def _handle_message(self, session: ClientSession, raw: str | bytes) -> None:
-        if not isinstance(raw, str) or len(raw.encode("utf-8")) > self.max_message_bytes:
+        if session.stop_receiving:
+            return
+        if not isinstance(raw, str):
+            await session.connection.close(code=4009, reason="message too large")
+            return
+        # Most encrypted payloads are ASCII. Avoid a second full allocation
+        # just to charge the limiter; keep UTF-8 accounting for other traffic.
+        raw_size = len(raw) if raw.isascii() else len(raw.encode("utf-8"))
+        if raw_size > self.max_message_bytes:
             await session.connection.close(code=4009, reason="message too large")
             return
         try:
@@ -633,7 +833,27 @@ class StarlyGateway:
             if session.role != "bridge":
                 await self._send_error(session.connection, "only a bridge can create pairing sessions")
                 return
-            await self._create_public_pairing(session)
+            try:
+                protocol = int(message.get("pairingProtocol", 1))
+            except (TypeError, ValueError):
+                protocol = 0
+            if protocol not in (1, 2) or (protocol == 2 and not session.public_key):
+                await self._send_error(session.connection, "unsupported pairing protocol")
+                return
+            lan_request_id = str(message.get("lanRequestId", ""))
+            lan_public_key = str(message.get("lanPublicKey", ""))
+            if lan_request_id or lan_public_key:
+                try:
+                    valid_lan = (protocol == 2 and len(lan_request_id) == 32 and
+                                 len(bytes.fromhex(lan_request_id)) == 16 and
+                                 len(lan_public_key) <= 100 and
+                                 len(base64.b64decode(lan_public_key, validate=True)) == 44)
+                except ValueError:
+                    valid_lan = False
+                if not valid_lan:
+                    await self._send_error(session.connection, "invalid LAN invitation")
+                    return
+            await self._create_public_pairing(session, protocol, lan_request_id, lan_public_key)
             return
         if message_type == "gateway_pairing_decision":
             if session.role != "bridge":
@@ -641,16 +861,32 @@ class StarlyGateway:
                 return
             await self._decide_public_pairing(session, message)
             return
-        now_monotonic = time.monotonic()
-        session.action_times = [item for item in session.action_times
-                                if now_monotonic - item < 60]
-        if len(session.action_times) >= 120:
-            await self._send_error(session.connection, "gateway rate limit exceeded")
+        started = time.monotonic()
+        wait = self.rate_limiter.reserve(session.pairing_id, session.device_id, raw_size)
+        if wait > self.rate_limiter.max_queue_seconds:
+            session.stop_receiving = True
+            # Closing is deliberate: old clients may otherwise send a newer
+            # encrypted counter before retrying this rejected message.
+            await self._send_error(session.connection, "gateway rate limit exceeded",
+                                   code="rate_limited",
+                                   client_message_id=str(message.get("clientMessageId", ""))[:256],
+                                   retry_after_ms=max(1, int(wait * 1000 + 0.999)))
+            await session.connection.close(code=4008, reason="rate limit exceeded")
             return
-        session.action_times.append(now_monotonic)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        queue_ms = max(0, int((time.monotonic() - started) * 1000))
         if message_type in ("gateway_device_list", "gateway_device_rename",
                             "gateway_device_revoke"):
             await self._handle_device_management(session, message)
+            return
+        if message_type == "gateway_turn_request":
+            if (self.turn_issuer is None or not session.public_key or
+                    not self.store.device_exists(session.pairing_id, session.device_id, session.role)):
+                await self._send_json(session.connection, {"type": "gateway_turn_unavailable"})
+            else:
+                await self._send_json(session.connection, self.turn_issuer.issue(
+                    session.pairing_id, session.device_id, session.role))
             return
         if message_type != "gateway_send" or not isinstance(message.get("payload"), dict):
             await self._send_error(session.connection, "unsupported gateway message")
@@ -662,7 +898,8 @@ class StarlyGateway:
         target_device_id = str(message.get("targetDeviceId", "")).strip()[:128]
         if target_device_id and not self.store.device_exists(
                 session.pairing_id, target_device_id, target_role):
-            await self._send_error(session.connection, "target device is not paired")
+            await self._send_error(session.connection, "target device is not paired",
+                                   client_message_id=str(message.get("clientMessageId", ""))[:256])
             return
         if not target_device_id:
             known_targets = self.store.devices(session.pairing_id, target_role)
@@ -672,16 +909,20 @@ class StarlyGateway:
                 await self._send_error(session.connection, "target device is required")
                 return
         client_message_id = str(message.get("clientMessageId", ""))[:256]
+        store_started = time.monotonic()
         seq, created = self.store.enqueue(
             session.pairing_id, session.device_id, target_role,
             message["payload"], client_message_id, target_device_id)
-        await self._send_json(session.connection, {
+        receipt = {
             "type": "gateway_accepted",
             "clientMessageId": str(message.get("clientMessageId", "")),
             "seq": seq,
             "duplicate": not created,
-        })
+            "gatewayWaitMs": queue_ms,
+            "gatewayStoreMs": max(0, int((time.monotonic() - store_started) * 1000)),
+        }
         if not created:
+            await self._send_json(session.connection, receipt)
             return
         envelope = {
             "type": "gateway_message",
@@ -692,8 +933,12 @@ class StarlyGateway:
             "createdAt": _now(),
             "payload": message["payload"],
         }
-        await self._send_to_role(
-            session.pairing_id, target_role, envelope, target_device_id)
+        # Schedule routing in commit order, before a slow or disconnected
+        # sender can hold up delivery of an already persisted message.
+        await asyncio.gather(
+            self._send_to_role(session.pairing_id, target_role, envelope, target_device_id),
+            self._send_json(session.connection, receipt),
+        )
 
     def _cleanup_public_pairings(self) -> None:
         now = _now()
@@ -702,11 +947,13 @@ class StarlyGateway:
             if pairing.expires_at > now
         }
 
-    async def _create_public_pairing(self, bridge: ClientSession) -> None:
+    async def _create_public_pairing(self, bridge: ClientSession, protocol: int = 1,
+                                     lan_request_id: str = "", lan_public_key: str = "") -> None:
         self._cleanup_public_pairings()
         for session_id, pairing in list(self.public_pairings.items()):
             if (pairing.pairing_id == bridge.pairing_id and
-                    pairing.bridge_device_id == bridge.device_id):
+                    pairing.bridge_device_id == bridge.device_id and
+                    bool(pairing.lan_request_id) == bool(lan_request_id)):
                 if pairing.phone_connection is not None:
                     await pairing.phone_connection.close(code=4000, reason="pairing replaced")
                 self.public_pairings.pop(session_id, None)
@@ -719,6 +966,9 @@ class StarlyGateway:
             secret_hash=_token_hash(secret),
             code=_pairing_code(),
             expires_at=_now() + PAIRING_TTL_SECONDS,
+            protocol=protocol,
+            lan_request_id=lan_request_id,
+            lan_public_key=lan_public_key,
         )
         self.public_pairings[pairing.session_id] = pairing
         await self._send_json(bridge.connection, {
@@ -727,6 +977,8 @@ class StarlyGateway:
             "secret": secret,
             "code": pairing.code,
             "expiresAt": pairing.expires_at,
+            "pairingProtocol": pairing.protocol,
+            "lanRequestId": pairing.lan_request_id,
         })
 
     async def _handle_public_pairing_connection(
@@ -754,9 +1006,16 @@ class StarlyGateway:
             pairing = self.public_pairings.get(session_id) if session_id else None
             if pairing is None and supplied_code:
                 pairing = next((item for item in self.public_pairings.values()
-                                if _normalize_pairing_code(item.code) == supplied_code), None)
+                                if not item.lan_request_id and
+                                _normalize_pairing_code(item.code) == supplied_code), None)
             if pairing is None or pairing.expires_at <= _now():
                 raise ValueError("pairing code is invalid or expired")
+            try:
+                phone_protocol = int(message.get("pairingProtocol", 1))
+            except (TypeError, ValueError):
+                phone_protocol = 0
+            if phone_protocol != pairing.protocol:
+                raise ValueError("phone and computer require matching pairing versions")
             pairing.attempts += 1
             if pairing.attempts > PAIRING_MAX_ATTEMPTS:
                 self.public_pairings.pop(pairing.session_id, None)
@@ -779,6 +1038,8 @@ class StarlyGateway:
                 decoded_public_key = b""
             if not 32 <= len(decoded_public_key) <= 256:
                 raise ValueError("invalid phone public key")
+            if pairing.lan_public_key and not hmac.compare_digest(pairing.lan_public_key, phone_public_key):
+                raise ValueError("LAN invitation belongs to another device")
             pairing.request_id = secrets.token_urlsafe(18)
             pairing.phone_device_id = phone_device_id
             pairing.phone_public_key = phone_public_key
@@ -793,6 +1054,10 @@ class StarlyGateway:
                 "requestId": pairing.request_id,
                 "verificationCode": pairing.verification_code,
                 "expiresAt": pairing.expires_at,
+                "pairingProtocol": pairing.protocol,
+                "pairingId": pairing.pairing_id,
+                "targetDeviceId": pairing.bridge_device_id,
+                "targetPublicKey": pairing.bridge_public_key,
             })
             bridges = [item for item in self.sessions
                        if item.pairing_id == pairing.pairing_id and
@@ -807,6 +1072,7 @@ class StarlyGateway:
                 "phoneName": pairing.phone_name,
                 "verificationCode": pairing.verification_code,
                 "expiresAt": pairing.expires_at,
+                "pairingProtocol": pairing.protocol,
             }) for item in bridges))
             await connection.wait_closed()
         except (asyncio.TimeoutError, json.JSONDecodeError, ValueError) as error:
@@ -835,6 +1101,9 @@ class StarlyGateway:
             await phone_connection.close(code=4003, reason="pairing rejected")
             self.public_pairings.pop(pairing.session_id, None)
             return
+        if pairing.protocol == 2 and message.get("verificationProtocol") != 2:
+            await self._send_error(bridge.connection, "independent key verification is required")
+            return
         try:
             self.store.register_device(
                 pairing.pairing_id, pairing.phone_device_id, "phone", 0,
@@ -849,6 +1118,7 @@ class StarlyGateway:
                 "targetDeviceId": pairing.bridge_device_id,
                 "targetPublicKey": pairing.bridge_public_key,
                 "verificationCode": pairing.verification_code,
+                "pairingProtocol": pairing.protocol,
             })
             await self._send_json(bridge.connection, {
                 "type": "gateway_pairing_approved",
@@ -892,7 +1162,7 @@ class StarlyGateway:
         })
 
     async def _replay(self, session: ClientSession) -> None:
-        for envelope in self.store.replay(
+        for envelope in self.store.iter_replay(
                 session.pairing_id, session.role, session.device_id,
                 session.last_acked_seq):
             await self._send_json(session.connection, {
@@ -905,6 +1175,7 @@ class StarlyGateway:
                 "replayed": True,
                 "payload": envelope["payload"],
             })
+            session.delivered_seq = int(envelope["seq"])
 
     async def _broadcast_presence(self, source: ClientSession, online: bool) -> None:
         await self._send_to_role(source.pairing_id,
@@ -925,19 +1196,117 @@ class StarlyGateway:
                        (not target_device_id or session.device_id == target_device_id)]
         if not targets:
             return
-        results = await asyncio.gather(
-            *(self._send_json(target.connection, message) for target in targets),
+        if role == "phone" and message["type"] == "gateway_message":
+            # Already durable. A slow cellular receiver must not hold up
+            # admission of the next frame addressed to another phone. Keep
+            # at most one extra envelope per peer, then use the SQLite spool.
+            for target in targets:
+                seq = int(message["seq"])
+                if seq <= target.queued_through:
+                    continue
+                if target.sender is None:
+                    target.sender = asyncio.create_task(self._drain_phone(target, message))
+                elif target.next_delivery is None:
+                    target.next_delivery = message
+                target.queued_through = seq
+            return
+        await asyncio.gather(
+            *(self._deliver(target, message) for target in targets),
             return_exceptions=True,
         )
-        _ = results
+
+    async def _drain_phone(self, target: ClientSession, first: JsonObject) -> None:
+        try:
+            await self._deliver(target, first)
+            if target.live and target.next_delivery is not None:
+                # Leave the slot occupied until all spill has drained. A newer
+                # envelope must never leap ahead of an older durable row.
+                await self._deliver(target, target.next_delivery)
+            while target.live and target.delivered_seq < target.queued_through:
+                through = target.queued_through
+                for row in self.store.iter_replay(target.pairing_id, target.role, target.device_id,
+                                                  target.delivered_seq):
+                    if not target.live:
+                        return
+                    source = str(row["sourceDeviceId"])
+                    await self._deliver(target, {
+                        "type": "gateway_message", "seq": row["seq"], "fromRole": "bridge",
+                        "fromDeviceId": source, "createdAt": row["createdAt"], "payload": row["payload"],
+                        "fromDevicePublicKey": self.store.device_public_key(target.pairing_id, source)})
+                if target.delivered_seq < through:
+                    raise RuntimeError("delivery spool interrupted")
+        except Exception:
+            # The receiver can replay from its own durable ACK on reconnect.
+            target.live = False
+            await target.connection.close(code=1011, reason="delivery interrupted")
+        finally:
+            target.sender = None
+            target.next_delivery = None
+
+    async def _deliver(self, target: ClientSession, message: JsonObject) -> None:
+        async with target.delivery_lock:
+            if not target.live:
+                return
+            seq = int(message["seq"]) if message["type"] == "gateway_message" else 0
+            if seq and seq <= target.delivered_seq:
+                # Committed during the handshake and included in the replay.
+                return
+            try:
+                await self._send_json(target.connection, message)
+            except (asyncio.TimeoutError, websockets.ConnectionClosed):
+                # Never let a later ACK cover an unsent earlier message.
+                target.live = False
+                await target.connection.close(code=1011, reason="delivery interrupted")
+                return
+            if seq:
+                target.delivered_seq = seq
 
     @staticmethod
     async def _send_json(connection: websockets.ServerConnection,
                          message: JsonObject) -> None:
-        await connection.send(json.dumps(message, ensure_ascii=False, separators=(",", ":")))
+        await asyncio.wait_for(connection.send(
+            json.dumps(message, ensure_ascii=False, separators=(",", ":"))), timeout=10)
 
-    async def _send_error(self, connection: websockets.ServerConnection, message: str) -> None:
-        await self._send_json(connection, {"type": "gateway_error", "message": message})
+    async def _send_error(self, connection: websockets.ServerConnection, message: str,
+                          *, code: str = "", client_message_id: str = "",
+                          retry_after_ms: int = 0) -> None:
+        payload: JsonObject = {"type": "gateway_error", "message": message}
+        if code:
+            payload["code"] = code
+        if client_message_id:
+            payload["clientMessageId"] = client_message_id
+        if retry_after_ms > 0:
+            payload["retryAfterMs"] = retry_after_ms
+        await self._send_json(connection, payload)
+
+    def health_request(self, connection: websockets.ServerConnection, request: object):
+        """Minimal readiness probe: process event loop and SQLite access only."""
+        if urllib.parse.urlsplit(str(getattr(request, "path", ""))).path != "/health":
+            return None
+        try:
+            self.store.connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+        except sqlite3.Error:
+            return connection.respond(HTTPStatus.SERVICE_UNAVAILABLE, "unavailable\n")
+        return connection.respond(HTTPStatus.OK, "ok\n")
+
+
+async def maintain_expiry(path: Path) -> None:
+    # Replay checks expires_at itself. We can yield to traffic between batches
+    # and retry a busy DB without exposing expired messages or delaying ready.
+    delay = EXPIRY_CHECK_SECONDS
+    while True:
+        await asyncio.sleep(delay)
+        started = time.monotonic()
+        try:
+            deleted = await asyncio.to_thread(expire_batch, path)
+        except sqlite3.Error as exc:
+            print(f"Gateway expiry deferred: {getattr(exc, 'sqlite_errorname', type(exc).__name__)}")
+            delay = EXPIRY_CHECK_SECONDS
+            continue
+        elapsed = time.monotonic() - started
+        if elapsed >= 0.25:
+            print(f"Gateway expiry: {deleted} rows in {elapsed:.3f}s")
+        delay = 0.1 if deleted == EXPIRY_BATCH_ROWS else EXPIRY_CHECK_SECONDS
 
 
 async def run_gateway() -> None:
@@ -947,19 +1316,21 @@ async def run_gateway() -> None:
     pairings_path = Path(os.environ.get(
         "STARLY_GATEWAY_PAIRINGS", str(data_dir / "pairings.json"))).resolve()
     pairings = load_pairings(pairings_path)
-    store = GatewayStore(data_dir / "gateway.sqlite3")
-    gateway = StarlyGateway(pairings, store)
+    db_path = data_dir / "gateway.sqlite3"
+    store = GatewayStore(db_path)
+    gateway = StarlyGateway(pairings, store, turn_issuer=load_turn_issuer())
     try:
         async with websockets.serve(
             gateway.handle,
             host,
             port,
+            process_request=gateway.health_request,
             max_size=DEFAULT_MAX_MESSAGE_BYTES,
             ping_interval=20,
             ping_timeout=20,
         ):
             print(f"Starly Gateway listening on ws://{host}:{port}/ws")
-            await asyncio.Future()
+            await maintain_expiry(db_path)
     finally:
         store.close()
 

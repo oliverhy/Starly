@@ -1,0 +1,20 @@
+<div class="viz-carousel" aria-label="离线测试">
+  <section class="sl-device" data-variant="原型一" data-page="ai">
+    <button data-tab="stats"><i data-lucide="chart-pie"></i>统计</button>
+    <button data-tab="ai">对话</button>
+  </section>
+  <section data-variant="原型二" hidden>
+    <button data-motion aria-pressed="false">动画</button>
+  </section>
+</div>
+<script>
+  document.querySelectorAll('[data-tab]').forEach(button => {
+    button.addEventListener('click', () => {
+      document.querySelector('.sl-device').dataset.page = button.dataset.tab;
+    });
+  });
+  const motion = document.querySelector('[data-motion]');
+  motion.addEventListener('click', () => motion.setAttribute('aria-pressed',
+    motion.getAttribute('aria-pressed') === 'true' ? 'false' : 'true'));
+  lucide.createIcons();
+</script>

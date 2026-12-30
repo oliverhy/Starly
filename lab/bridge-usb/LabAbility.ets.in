@@ -1,0 +1,29 @@
+import { UIAbility, Want, AbilityConstant } from '@kit.AbilityKit';
+import { window } from '@kit.ArkUI';
+import meter from '../service/UsbMeter';
+import remoteInputClient from '../service/RemoteInputClient';
+
+export default class EntryAbility extends UIAbility {
+  private active: boolean = false;
+
+  onCreate(want: Want, _params: AbilityConstant.LaunchParam): void {
+    meter.boot = meter.now();
+    meter.control = Number(want.parameters?.['usbControl'] ?? 0);
+    meter.ticket = String(want.parameters?.['usbTicket'] ?? '');
+    this.active = meter.allowed(meter.control) && /^[a-f0-9]{32}$/.test(meter.ticket);
+  }
+
+  onWindowStageCreate(stage: window.WindowStage): void {
+    stage.getMainWindowSync().setWindowKeepScreenOn(this.active).catch((): void => {});
+    stage.loadContent(this.active ? 'pages/Index' : 'pages/LabIdle');
+  }
+
+  onBackground(): void {
+    if (this.active) meter.emit('background');
+  }
+
+  onDestroy(): void {
+    meter.close();
+    remoteInputClient.disconnect();
+  }
+}

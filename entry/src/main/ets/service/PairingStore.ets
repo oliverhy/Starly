@@ -6,6 +6,9 @@ import secureSecretStore from './SecureSecretStore';
 const STORE_NAME = 'starly_pairing';
 
 class PairingStore {
+  // LAN discovery, a new gateway session and an authenticated move can
+  // arrive together. Never let an earlier key-store write finish last.
+  private writeTail: Promise<void> = Promise.resolve();
   private cachedToken: string = '';
   private cachedProtectedToken: string = '';
   private cachedGatewayToken: string = '';
@@ -18,6 +21,7 @@ class PairingStore {
   private cachedProtectedDeviceCredential: string = '';
 
   async load(context: common.UIAbilityContext): Promise<PairingConfig> {
+    await this.writeTail;
     const config = new PairingConfig();
     try {
       const store = await preferences.getPreferences(context, STORE_NAME);
@@ -97,6 +101,12 @@ class PairingStore {
       } catch (_error) {
         config.gatewayPeerPublicKeys = {};
       }
+      const verifiedKeysJson = await store.get('gatewayVerifiedPeerKeys', '{}') as string;
+      try {
+        config.gatewayVerifiedPeerKeys = JSON.parse(verifiedKeysJson) as Record<string, string>;
+      } catch (_error) {
+        config.gatewayVerifiedPeerKeys = {};
+      }
     } catch (error) {
       throw new Error(`读取配对信息失败：${JSON.stringify(error)}`);
     }
@@ -104,6 +114,12 @@ class PairingStore {
   }
 
   async save(context: common.UIAbilityContext, config: PairingConfig): Promise<void> {
+    const pending = this.writeTail.then((): Promise<void> => this.persist(context, config));
+    this.writeTail = pending.catch((): void => {});
+    return pending;
+  }
+
+  private async persist(context: common.UIAbilityContext, config: PairingConfig): Promise<void> {
     try {
       const store = await preferences.getPreferences(context, STORE_NAME);
       await store.put('mode', config.mode);
@@ -136,6 +152,7 @@ class PairingStore {
       await store.put('gatewayPrivateKeyProtected', protectedPrivateKey);
       await store.put('gatewayPublicKey', config.gatewayPublicKey);
       await store.put('gatewayPeerPublicKeys', JSON.stringify(config.gatewayPeerPublicKeys));
+      await store.put('gatewayVerifiedPeerKeys', JSON.stringify(config.gatewayVerifiedPeerKeys));
       let protectedSessionToken = this.cachedProtectedSessionToken;
       if (config.gatewaySessionToken !== this.cachedSessionToken ||
         (config.gatewaySessionToken.length > 0 && protectedSessionToken.length === 0)) {
@@ -166,6 +183,12 @@ class PairingStore {
   }
 
   async clear(context: common.UIAbilityContext): Promise<void> {
+    const pending = this.writeTail.then((): Promise<void> => this.clearPersisted(context));
+    this.writeTail = pending.catch((): void => {});
+    return pending;
+  }
+
+  private async clearPersisted(context: common.UIAbilityContext): Promise<void> {
     try {
       const store = await preferences.getPreferences(context, STORE_NAME);
       await store.clear();

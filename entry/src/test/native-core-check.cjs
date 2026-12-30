@@ -1,0 +1,223 @@
+// Run native-core-build.ps1 first. No phone, accounts, network or real conversations.
+'use strict';
+const assert = require('node:assert/strict');
+const requests = [];
+const olderRequests = [];
+const {load, calls} = require('./native-host.cjs')(undefined, undefined, (op, s) => {
+  if (op === 'dedup' || op === 'latest') requests.push(JSON.parse(s));
+  if (op === 'older') olderRequests.push(JSON.parse(s));
+});
+const {CodexMessage, CodexResource} = load('CodexModels');
+const {NativeHistory} = load('NativeHistory');
+const {NativeMarkdownStream} = load('NativeMarkdownStream');
+const {NativeLiveTextReducer} = load('NativeLiveTextReducer');
+const {CodexMarkdownStream} = load('CodexMarkdown');
+const plain = x => JSON.parse(JSON.stringify(x));
+const row = (id, text, extra) => Object.assign(new CodexMessage(), {
+  id, text, role:'assistant', turnId:'t', turnState:'active'
+}, extra);
+let protectedIds = [];
+const h = new NativeHistory(() => protectedIds);
+const img = new CodexResource();
+img.name = 'not-to-cross-napi';
+const a = row('a','文字', {images:['image-not-to-cross-napi'], resources:[img], activityDetail:'log-not-to-cross-napi'});
+const b = row('b','文字补充');
+const rows = [a,b];
+assert.equal(h.dedup(rows)[0],a);
+assert.equal(JSON.stringify(requests).includes('not-to-cross-napi'),false);
+assert.deepEqual(requests.at(-1).indices,[0,1]);
+assert.equal(h.dedup(rows).length,2);
+assert.deepEqual(requests.at(-1).indices,[]);
+const edited = h.resolve(a,row('a','文字和图片'));
+assert.equal(edited.images[0],a.images[0]);
+assert.equal(edited.resources[0],img);
+b.aliases.push('a');
+assert.equal(h.dedup(rows).length,1);
+assert.deepEqual(requests.at(-1).indices,[1], 'isolated resolve must not evict batch');
+b.aliases.pop();
+a.deliveryState='running';
+protectedIds=['local-new'];
+assert.equal(h.dedup(rows).length,2);
+assert.deepEqual(requests.at(-1).indices,[0,1]);
+assert.deepEqual(requests.at(-1).protected,protectedIds);
+a.images[0]='replacement-not-to-cross-napi';
+const continuation = row('a','文字追加');
+assert.equal(h.dedup([a, continuation])[0].images[0],a.images[0]);
+a.images[0]='another';
+assert.equal(h.dedup([a, continuation])[0].images[0],'another', 'call-local image references');
+assert.deepEqual(requests.at(-1).indices,[]);
+const done = row('a','定稿', {turnState:'completed'});
+assert.equal(h.dedup([done,row('a','定稿之前的长草稿')])[0].text,'定稿');
+h.reset();
+assert.equal(h.dedup([done])[0],done);
+assert.equal(requests.at(-1).base,0);
+assert.deepEqual(requests.at(-1).indices,[0]);
+
+const reference = new CodexMarkdownStream();
+const native = new NativeMarkdownStream();
+let samples=0;
+function check(s) {
+  assert.deepEqual(plain(native.render(s)), plain(reference.render(s)), 'Markdown frame '+samples);
+  samples++;
+}
+const fence = '# 中文🙂\r\n\r\n' + '\x60\x60\x60rust\n';
+for (const s of [fence,fence+'fn',fence+'fn main() {','换行\n\n例子\uD83D','换行\n\n例子🙂','']) check(s);
+require('../../../lab/mobile-rust/baseline.cjs').prepare();
+const fixture = require('../../../lab/mobile-rust/fixtures.cjs')().tests;
+const {Driver} = require('../../../lab/mobile-rust/target/ark/Driver');
+const referenceHistory = new Driver();
+protectedIds = [];
+const base = Array.from({length:64},(_,i)=>row('m'+i,'行'+i,{turnId:'t'+i,timestamp:i+1}));
+const compareHistory = list => assert.deepEqual(plain(h.dedup(list)),plain(referenceHistory.deduplicateCodexMessages(list)));
+const projected = requests.length;
+compareHistory(base);
+assert.equal(requests.length,projected,'unique keys do not require a body projection');
+compareHistory([...base,row('m49','新49'),row('m8','新8'),row('m49','新49再更新')]);
+assert.equal(requests.at(-1).count,5,'only duplicated groups cross the boundary');
+compareHistory([...base,row('mapped','新正文',{aliases:['m41'],turnId:'t41'})]);
+compareHistory([...base,row('0'.repeat(24),'行12',{timestamp:13,turnId:'t12'})]);
+compareHistory([...base,row('cmd','<external_codex_apps_open_page> test',{role:'user'})]);
+compareHistory([...base,row('cmd','\uFEFF<external_codex_apps_open_page> test',{role:'user'})]);
+const echo = (id,text)=>row(id,text,{role:'user',timestamp:42});
+const ack = echo('ack','测试');
+for(const [prefix,count] of [['\uFEFF',1],['\u0085',2]]) {
+  const copy = echo('local-copy',prefix+'测试');
+  compareHistory([copy,ack]);
+  assert.equal(h.dedup([copy,ack]).length,count);
+  assert.equal(copy.text,prefix+'测试');
+  protectedIds=['local-copy'];
+  assert.equal(h.dedup([copy,ack]).length,2,'even a text match must preserve an outstanding receipt');
+  protectedIds=[];
+}
+const prior = base.slice(6);
+const missing = base.slice(0,8);
+const prepend = h.older(prior,missing);
+assert.deepEqual(plain(h.insert(prior,prepend,'native:m6')),plain(base));
+const gap = h.older(prior,base.slice(0,2));
+assert.deepEqual(plain(h.insert(prior,gap,'rollout:m16')),plain([...base.slice(6,16),...base.slice(0,2),...base.slice(16)]));
+const update = row('m7','行7（补全）',{turnId:'t7',turnState:'completed'});
+const repaired = h.older(prior,[...base.slice(0,6),update]);
+assert.equal(h.insert(prior,repaired,'native:m6').find(m=>m.id==='m7').text,update.text);
+assert.equal(olderRequests.at(-1).count,2,'only the unfinished reply and its correction should cross NAPI');
+const running = row('tool-2','查看图片',{role:'activity',activityKind:'image',activityStatus:'running'});
+const finished = {...running,activityStatus:'completed',images:['thumb'],imageCount:1,activityDetail:'已查看'};
+const visible = prior.concat(running);
+const overlap = h.older(visible,[...missing.slice(0,7),update,finished]);
+assert.equal(olderRequests.at(-1).count,4,'only the two repair pairs need full bodies');
+assert.equal(overlap.repairedBody,true);
+assert.equal(overlap.linked.size,2);
+const joined = h.insert(visible,overlap,'native:m6');
+assert.equal(joined.length,base.length+1);
+assert.equal(joined[7].text,update.text);
+assert.equal(joined[8],base[8]);
+assert.equal(joined.at(-1).activityDetail,'已查看');
+assert.equal(joined.at(-1).images[0],'thumb');
+assert.equal(running.activityStatus,'running');
+assert(calls.get('overlaps')>0);
+const snapshot = base.slice(20,28);
+snapshot[3] = row('m23','短定稿',{turnId:'t23',timestamp:24,turnState:'completed'});
+const changed = h.latest(base,snapshot,true);
+assert(changed.changed);
+assert.equal(changed.rows[23].text,'短定稿');
+assert.equal(changed.rows[19],base[19]);
+assert.equal(changed.rows[28],base[28]);
+assert.equal(requests.at(-1).count,16,'a contiguous revision must not transfer the whole archive');
+assert.equal(h.latest(changed.rows,base.slice(20,28),true).changed,false,'late draft must not rewrite a final');
+const swappedPage = [base[31],base[30]];
+const reorder = h.latest(base,swappedPage,true);
+assert.equal(reorder.rows[30].id,'m31');
+assert.equal(requests.at(-1).count,66,'crossing anchors require full reconciliation');
+const queued = [...base,row('local-unacknowledged','请继续',{role:'user',deliveryState:'native_queued'})];
+assert.equal(h.latest(queued,snapshot,true).rows.at(-1),queued.at(-1));
+assert.equal(requests.at(-1).count,queued.length+snapshot.length);
+// Revisions and new commands alternate constantly. A short revision must
+// not evict the full archive; isolated queued rows retain their real slots.
+const mixed = new NativeHistory(()=>['local-unacknowledged']);
+const cmd = row('op-1','执行',{turnId:'t63',role:'activity',activityKind:'command',activityStatus:'running'});
+const inserted = mixed.latest(queued,[cmd],false).rows;
+assert(inserted.includes(cmd));
+const seen = mixed.latest(inserted,snapshot,true);
+assert.equal(seen.rows.at(-1),queued.at(-1));
+assert.equal(requests.at(-1).count,16);
+const add = mixed.latest(seen.rows,[{...cmd,id:'op-2'}],false);
+assert.equal(add.rows.length,inserted.length+1);
+assert(requests.at(-1).indices.length<8,'window must not evict archive');
+const oldCount = calls.get('older');
+const queuedPage = mixed.older([...prior,queued.at(-1)],missing);
+assert.equal(calls.get('older'),oldCount,'queued row should not force full projection');
+assert.deepEqual(plain(mixed.insert([...prior,queued.at(-1)],queuedPage,'native:m6')),plain(queued));
+mixed.latest(queued,[{...snapshot[0],aliases:['local-unacknowledged']}],true);
+assert.equal(requests.at(-1).count,queued.length+1,'queue alias forces full resolution');
+mixed.reset();
+mixed.latest(queued,snapshot,true);
+assert.equal(requests.at(-1).base,0);
+for(const name of ['md-mixed','md-code']) for (const text of fixture[name].texts) check(text);
+check('|标题|说明|\n|---|---|\n|行|::codex-inline-vis{"v":1}|');
+assert(calls.get('appendMarkdown') > 1);
+for (const tail of ['中文🙂'.repeat(65)+'\n===', '前面\n\n最后一段文字 :codex-annotation{index="1"} 后续',
+  '\uFEFF# 标题', '\uFEFF\n> 引用', '\uFEFF~~~\uFEFFts\n原文\uFEFF\n~~~', '\uFEFF- [x]\uFEFF完成',
+  '\u0085# 普通段落', '| a \uFEFF| b |\n|---|---|\n| 1 | 2 |',
+  'a | b\n--- | ---\n1 | 2', '123. 列表', '提示\n\n这一段改了', '改稿后\n\n列出\n- 明细']) {
+  let prefix = '';
+  for (const c of tail) check(prefix+=c);
+}
+const kernel = require('../main/rust/target/release/starly_core.node').create();
+kernel('markdown','段落：开头');
+const tiny = kernel('appendMarkdown','补充'.repeat(2048));
+assert(tiny.length < 100 && JSON.parse(tiny).paragraphKey, 'long paragraph returns only a new key');
+
+// The raw single-row path and indexed multi-row path must agree, even
+// when the body contains a protocol-looking prefix, NUL and surrogate pairs.
+const stream = new NativeLiveTextReducer();
+const detail = messages => ({id:'thread', updateMode:'delta', messages});
+const seed = '+[null]\0🙂';
+const assistant = (id, text) => ({id, role:'assistant', text});
+const delta = (id, base, append) => ({...assistant(id,''), textAppend:append,
+  textBaseLength:base.length, textBaseTail:base});
+assert(stream.apply(detail([assistant('A',seed),assistant('B','二')])));
+const first = delta('A',seed,'+');
+assert(stream.apply(detail([first])));
+assert.equal(first.text,seed+'+');
+const pair = [delta('A',first.text,'一'), delta('A',first.text+'一','二')];
+assert(stream.apply(detail(pair)));
+assert.deepEqual(pair.map(m=>m.text),[seed+'+一',seed+'+一二']);
+const other = delta('B','二','三');
+assert(stream.apply(detail([{role:'user',text:'保留'},other])));
+assert.equal(other.text,'二三');
+const swapped = stream.sequence('a',6,[],'b',1);
+assert(swapped.accepted && swapped.recover && swapped.retry);
+assert.equal(stream.sequence('b',1,swapped.retired,'a',7).accepted,false);
+assert.equal(stream.sequence('b',1,swapped.retired,'b',3).recover,true);
+assert.equal(stream.sequence('b',3,swapped.retired,'b',3).accepted,false);
+assert.equal(stream.sequence('b',3,swapped.retired,'b',1).accepted,false);
+assert.equal(stream.sequence('b',3,swapped.retired,'b',4).recover,false);
+const progressCount = calls.get('progress');
+assert.equal(stream.sequence('b',4,swapped.retired,'b',5).seq,5);
+assert.equal(calls.get('progress'),progressCount,'consecutive packets must reuse only the step classification');
+assert.equal(stream.sequence('b',5,swapped.retired,'b',5).accepted,false);
+assert.equal(stream.sequence('b',5,swapped.retired,'a',6).accepted,false);
+assert.equal(stream.sequence('b',5,swapped.retired,'c',6).retry,true);
+assert.equal(stream.sequence('b',0,swapped.retired,'b',3).recover,false);
+assert(calls.get('progress')>0);
+stream.clear();
+assert.equal(stream.apply(detail([delta('B','二三','四')])),false);
+assert(stream.apply(detail([assistant('A',seed)])));
+const accelerated = delta('A',seed,'+');
+assert(stream.apply(detail([accelerated])));
+assert.equal(accelerated.text,seed+'+');
+assert(calls.get('extend')>0,'single-row continuation did not use the fast path');
+assert.equal(stream.apply(detail([{...delta('A',seed+'+','x'),textBaseRenderKey:'wrong'}])),false);
+assert.equal(stream.apply(detail([delta('A',seed+'+','未恢复')])),false);
+assert(stream.apply(detail([assistant('A',seed)])));
+assert.equal(stream.apply({...detail([delta('A',seed,'串会话')]),id:'other'}),false);
+const probe = new NativeLiveTextReducer();
+assert(probe.apply(detail(Array.from({length:64},(_,i)=>assistant('r'+i,seed)))));
+const replay = [{...detail([delta('r0',seed,'a'),delta('r0',seed+'a','b')]),contentSequence:2},
+  {...detail([delta('r63',seed,'c')]),contentSequence:3}];
+assert.equal(probe.validateReplay([...replay,{...detail([delta('r0',seed,'bad')]),contentSequence:4}],1),false);
+assert(probe.validateReplay(replay,1));
+assert(probe.validateReplay(replay,1));
+for (const f of replay) assert(probe.apply(f));
+assert.equal(replay[0].messages[1].text,seed+'ab');
+assert.equal(replay[1].messages[0].text,seed+'c');
+console.log('PASS: native history diff, attachment isolation, '+samples+' Markdown frames, text and cursor recovery');

@@ -30,3 +30,22 @@
 /gateway/data
 /artifacts
 /output
+/.env
+/.env.*
+!/.env.example
+**/target/
+
+# Local benchmark samples and acceptance exports
+/lab/mobile-rust/device-samples.json
+/lab/mobile-rust/results.json
+/pc/native/bridge_lab/STAGE*-runs.csv
+/pc/native/bridge_lab/STAGE*-results.json
+/pc/native/offline_core/results/
+/pc/native/desktop/qa/acceptance-*.json
+
+# Standalone design studies, not app resources
+/docs/alma-dual-live.html
+/docs/starly-alma-five.html
+/docs/starly-mobile-five.html
+/docs/starly-studio-11-15.html
+/docs/starly-studio-11-15.png

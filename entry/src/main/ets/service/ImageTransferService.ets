@@ -1,6 +1,8 @@
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { image } from '@kit.ImageKit';
-import { fileIo } from '@kit.CoreFileKit';
+import { fileIo, picker as filePicker } from '@kit.CoreFileKit';
+import { media } from '@kit.MediaKit';
+import { CodexComposerImage } from '../model/CodexComposerDrafts';
 import { util } from '@kit.ArkTS';
 
 export interface EncodedImage {
@@ -13,18 +15,84 @@ const MAX_IMAGE_BYTES: number = 6 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: number = 2048;
 
 class ImageTransferService {
-  async pickImage(): Promise<string | null> {
+  async pickImages(limit: number, allowVideo: boolean = false): Promise<string[]> {
+    if (limit < 1) return [];
     const picker = new photoAccessHelper.PhotoViewPicker();
     const result = await picker.select({
-      MIMEType: photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE,
-      maxSelectNumber: 1,
+      MIMEType: allowVideo ? photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE :
+        photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE,
+      maxSelectNumber: limit,
       isPhotoTakingSupported: true,
       isOriginalSupported: false
     });
-    if (result.photoUris.length === 0) {
-      return null;
+    return result.photoUris;
+  }
+
+  async pickFiles(limit: number): Promise<string[]> {
+    if (limit < 1) return [];
+    return new filePicker.DocumentViewPicker().select({ maxSelectNumber: limit });
+  }
+
+  async prepareFile(uri: string, limit: number): Promise<CodexComposerImage> {
+    const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
+    try {
+      const stat = await fileIo.stat(file.fd);
+      if (stat.size <= 0 || stat.size > limit) throw new Error('单文件限局域网 1 GB、公网 200 MB，且不能为空');
+      const item = new CodexComposerImage(uri, '', stat.size);
+      item.fileName = file.name || decodeURIComponent(uri.split('?')[0].split('/').pop() ?? '');
+      if (!item.fileName) throw new Error('无法读取文件名，请重新选择');
+      item.transferId = 'file-v1-' + util.generateRandomUUID(true);
+      item.isVideo = /\.(mp4|mov|m4v|webm|mkv|avi|3gp)$/i.test(item.fileName);
+      if (item.isVideo) {
+        try {
+          await this.prepareVideo(item, file.fd);
+        } catch (_error) {
+          // A missing device codec must not prevent sending the original.
+        }
+      }
+      return item;
+    } finally {
+      await fileIo.close(file);
     }
-    return result.photoUris[0];
+  }
+
+  private async prepareVideo(item: CodexComposerImage, fd: number): Promise<void> {
+    const metadata = await media.createAVMetadataExtractor();
+    let width = 192;
+    let height = 108;
+    try {
+      metadata.fdSrc = { fd: fd, offset: 0, length: item.size };
+      const info = await metadata.fetchMetadata();
+      const seconds = Math.max(0, Math.round(Number(info.duration) / 1000));
+      if (Number.isFinite(seconds)) {
+        item.duration = Math.floor(seconds / 60) + ':' + (seconds % 60).toString().padStart(2, '0');
+      }
+      const w = Number(info.videoWidth);
+      const h = Number(info.videoHeight);
+      if (w > 0 && h > 0) {
+        const scale = Math.min(1, 240 / Math.max(w, h));
+        width = Math.max(2, Math.round(w * scale));
+        height = Math.max(2, Math.round(h * scale));
+      }
+    } finally {
+      await metadata.release();
+    }
+    const generator = await media.createAVImageGenerator();
+    try {
+      generator.fdSrc = { fd: fd, offset: 0, length: item.size };
+      const frame = await generator.fetchFrameByTime(0, media.AVImageQueryOptions.AV_IMAGE_QUERY_NEXT_SYNC,
+        { width: width, height: height });
+      const packer = image.createImagePacker();
+      try {
+        const bytes = await packer.packToData(frame, { format: 'image/jpeg', quality: 76, bufferSize: 160 * 1024 });
+        item.poster = 'data:image/jpeg;base64,' + await new util.Base64Helper().encodeToString(new Uint8Array(bytes));
+      } finally {
+        await frame.release();
+        await packer.release();
+      }
+    } finally {
+      await generator.release();
+    }
   }
 
   async encodeImage(uri: string): Promise<EncodedImage> {

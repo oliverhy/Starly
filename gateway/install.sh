@@ -35,7 +35,7 @@ Starly Gateway 一键安装器
 安装前请确保：
   1. 服务器拥有公网 IPv4，80/443 端口可从互联网访问。
   2. 域名模式下，域名 A 记录已经指向本机公网 IP。
-  3. install.sh 与 starly_gateway.py、requirements.txt 位于同一目录。
+  3. install.sh 与 starly_gateway.py、backup.py、requirements.txt 位于同一目录。
 EOF
 }
 
@@ -94,6 +94,7 @@ done
 [[ -n "$MODE" && -n "$IDENTIFIER" ]] || { usage; fail "必须指定 --domain 或 --ip"; }
 [[ "$EMAIL" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || fail "邮箱格式不正确"
 [[ -f "$SCRIPT_DIR/starly_gateway.py" ]] || fail "找不到 $SCRIPT_DIR/starly_gateway.py"
+[[ -f "$SCRIPT_DIR/backup.py" ]] || fail "找不到 $SCRIPT_DIR/backup.py"
 [[ -f "$SCRIPT_DIR/requirements.txt" ]] || fail "找不到 $SCRIPT_DIR/requirements.txt"
 
 if [[ "$MODE" == "domain" ]]; then
@@ -185,6 +186,7 @@ fi
 install -d -m 0755 "$APP_DIR/app"
 install -d -o starly -g starly -m 0750 "$DATA_DIR"
 install -m 0644 "$SCRIPT_DIR/starly_gateway.py" "$APP_DIR/app/starly_gateway.py"
+install -m 0644 "$SCRIPT_DIR/backup.py" "$APP_DIR/app/backup.py"
 install -m 0644 "$SCRIPT_DIR/requirements.txt" "$APP_DIR/app/requirements.txt"
 
 if [[ ! -x "$APP_DIR/venv/bin/python" ]]; then
@@ -342,8 +344,10 @@ server {
 
     location = /health {
         access_log off;
-        add_header Content-Type text/plain;
-        return 200 'ok\n';
+        proxy_http_version 1.1;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 3s;
+        proxy_pass http://127.0.0.1:8780/health;
     }
 
     location /ws {

@@ -1,0 +1,218 @@
+import systemDateTime from '@ohos.systemDateTime';
+import { CodexMessage, CodexResource, CodexInlineRange, CodexQueueItem, codexMessageImageCount, parseCodexThread } from '../model/CodexModels';
+import { isQueuedCodexPrompt, reconcileCodexSnapshotOrder, codexTimelineItemIndex, CodexHistoryWindow, CodexMessageIndex, removeShadowedCodexCommands, isSettledCodexTurn } from '../model/CodexTimeline';
+import { CodexMarkdownStream } from '../model/CodexMarkdown';
+import { NativeHistory } from '../service/NativeHistory';
+import { NativeMarkdownStream } from '../service/NativeMarkdownStream';
+import { NativeLiveTextReducer } from '../service/NativeLiveTextReducer';
+import { LiveTextReducer } from '../service/LiveTextReducer';
+
+class HistoryCase {
+  private pendingCodexSends: Map<string, boolean> = new Map();
+  private selectedCodexTaskId: string = 'benchmark';
+  private codexQueueItems: CodexQueueItem[] = [];
+  private transcriptKernel?: NativeHistory;
+  private selectedCodexMessages: CodexMessage[] = [];
+  private codexDetailVersion: number = 0;
+  constructor(useRust: boolean) {
+    if (useRust) this.transcriptKernel = new NativeHistory((): string[] => []);
+  }
+
+  read(data: CodexMessage[]): CodexMessage[] {
+    return this.deduplicateCodexMessages(data);
+  }
+
+  prepend(current: CodexMessage[], page: CodexMessage[]): CodexMessage[] {
+    this.selectedCodexMessages = current;
+    const plan = this.planOlderCodexMessages(page);
+    this.insertCodexHistoryWindow(plan, current[0].id);
+    return this.selectedCodexMessages;
+  }
+
+  update(current: CodexMessage[], incoming: CodexMessage[]): CodexMessage[] {
+    this.selectedCodexMessages = current;
+    const authoritative = true;
+    // PRODUCTION_LATEST
+    if (!changed && ordered === merged) return current;
+    return nativePlan ? nativePlan.rows : this.deduplicateCodexMessages(ordered);
+  }
+  private rekeyCodexMessageArrival(oldId: string, newId: string): void {
+    if (oldId !== newId) throw new Error('unexpected rename');
+  }
+  // PRODUCTION_HISTORY_METHODS
+}
+
+class Cursor {
+  private liveTextReducer?: NativeLiveTextReducer;
+  private syncStreamId: string = '';
+  private syncStreamSequence: number = 0;
+  private watchNeedsRetry: boolean = false;
+  private retiredSyncStreams: string[] = [];
+  constructor(native?: NativeLiveTextReducer) { this.liveTextReducer = native; }
+  private scheduleSyncRecovery(): void { throw new Error('unexpected recovery'); }
+  // PRODUCTION_SEQUENCE
+}
+
+function now(): number {
+  return systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, true) / 1000000;
+}
+
+function rows(count: number, start: number): CodexMessage[] {
+  const data: CodexMessage[] = [];
+  for (let i = start; i < start + count; i++) {
+    const m = new CodexMessage();
+    m.id = 'msg-' + i;
+    m.turnId = 'turn-' + Math.floor(i / 8);
+    m.turnState = 'completed';
+    m.timestamp = 1700000000 + i;
+    const pos = i % 8;
+    m.role = pos === 0 ? 'user' : ((pos === 1 || pos === 7) ? 'assistant' : 'activity');
+    if (m.role === 'activity') {
+      m.activityKind = 'command';
+      m.activityDetail = '离线输出' + i + '\n'.repeat(10);
+      m.activityStatus = 'completed';
+      m.text = '已运行命令';
+    } else if (pos === 7) {
+      m.text = '多轮对话，中文表格和图片。🌏'.repeat(34);
+      m.phase = 'final_answer';
+      m.aliases = ['final-' + i];
+      if (i % 24 === 7) {
+        m.images = ['data:image/png;base64,' + 'a'.repeat(2048)];
+        const link = new CodexResource();
+        link.resourceId = 'media-' + i;
+        m.resources = [link];
+      }
+    } else {
+      m.text = '继续检查长任务。';
+    }
+    data.push(m);
+  }
+  return data;
+}
+
+function frames(n: number, kind: string): Record<string, Object>[] {
+  let text = kind === 'code' ? '代码如下：\n\n```rust\n' : '开始🙂';
+  let row: Record<string, Object> = {'id':'m', 'role':'assistant', 'text':text, 'renderKey':'k0'};
+  const packet: Record<string, Object> = {'id':'test', 'updateMode':'latest', 'messages':[row]};
+  const out: Record<string, Object>[] = [packet];
+  for (let i = 0; i < n; i++) {
+    const delta = kind === 'code' ? 'fn main() { /* 数据测试 */ }\n'.repeat(3) :
+      (kind === 'mixed' ? (i % 4 === 0 ? '\n\n# 输出标题\n\n' : '这是**第 ' + i + ' 行**的测试输出。\n') :
+      (i % 4 === 0 ? ' 流式输出 🌏' : ' abcdef-0123456789'));
+    row = {'id':'m', 'role':'assistant', 'textAppend':delta, 'textBaseTail':text.slice(-6),
+      'textBaseLength':text.length, 'textBaseRenderKey':'k'+i, 'renderKey':'k'+(i+1)};
+    const next: Record<string, Object> = {'id':'test','updateMode':'delta','messages':[row]};
+    out.push(next);
+    text += delta;
+  }
+  for (let i=0; i<out.length; ++i) {
+    out[i]['syncStreamId'] = 'bench';
+    out[i]['syncStreamSeq'] = i+1;
+  }
+  return out;
+}
+
+function replay(packets: Record<string, Object>[], useRust: boolean, markdown: boolean, checkCursor: boolean = false): string {
+  const r: LiveTextReducer = useRust ? new NativeLiveTextReducer() : new LiveTextReducer();
+  const cursor = new Cursor(useRust ? r as NativeLiveTextReducer : undefined);
+  const md = new CodexMarkdownStream();
+  const rm = new NativeMarkdownStream();
+  let text = '';
+  let keys = 0;
+  for (let i = 0; i < packets.length; i++) {
+    const p = packets[i];
+    const msg = (p['messages'] as Record<string, Object>[])[0];
+    if (i > 0) msg['text'] = '';
+    if (checkCursor && !cursor.acceptSyncStream(p)) throw new Error('cursor lost');
+    if (!r.apply(p)) throw new Error('apply '+i+' rust='+useRust);
+    text = msg['text'] as string;
+    if (markdown) {
+      const blocks = useRust ? rm.render(text) : md.render(text);
+      if (blocks.length) keys += blocks.length + blocks[blocks.length - 1].key.length;
+    }
+  }
+  return keys + ':' + text;
+}
+
+function pause(): Promise<void> {
+  return new Promise<void>((resolve: () => void) => { setTimeout(resolve,16); });
+}
+
+@Entry
+@Component
+struct DeviceBench {
+  @State label: string = '离线对照 · 准备中';
+  private run: string = String(Date.now());
+  aboutToAppear(): void {
+    setTimeout(() => {
+      this.measure().catch((e: Error) => {
+        this.label = '异常 ' + e.message;
+        console.error('StarlyAB '+this.run+' error '+e.message+' '+e.stack);
+      });
+    },300);
+  }
+
+  private async compare(name: string, fn: (rust:boolean) => string, batch: number = 1): Promise<void> {
+    this.label = '离线对照 · '+ name;
+    const a: number[] = [];
+    const b: number[] = [];
+    const expected = fn(false);
+    if (expected !== fn(true)) throw new Error('mismatch '+name);
+    for (let i = 0; i < 11; i++) {
+      for (let j = 0; j < 2; j++) {
+        const native = (i+j)%2 === 0;
+        await pause();
+        const t0 = now();
+        let check = '';
+        for (let k = 0; k < batch; k++) check = fn(native);
+        const elapsed = (now() - t0) / batch;
+        if (expected !== check) throw new Error('diverged '+name);
+        if (i >= 2) (native ? b : a).push(Math.round(elapsed*1000)/1000);
+      }
+    }
+    console.info('StarlyAB '+this.run+' '+name+' '+JSON.stringify(a)+' '+JSON.stringify(b));
+  }
+
+  private async measure(): Promise<void> {
+    console.info('StarlyAB '+this.run+' start');
+    const first = rows(40, 1600);
+    const input: Record<string, Object> = {'id':'test', 'messages':first};
+    const wire = JSON.stringify(input);
+    const history = rows(1600,40);
+    const page = rows(48,0);
+    const small = rows(48,1560);
+    const overlap = rows(104, 1536);
+    const long = history.concat(overlap);
+    const stream = frames(768,'clean');
+    const code = frames(180,'code');
+    const mixed = frames(128,'mixed');
+    const refresh = rows(40,1600);
+    refresh[39].text += '补齐内容';
+    const js = new HistoryCase(false);
+    const rust = new HistoryCase(true);
+    const sig = (r: CodexMessage[]): string => r.length + ':' + r[0].id + ':' + r[r.length-1].id;
+    await this.compare('open15',(n:boolean):string => sig(new HistoryCase(n).read(parseCodexThread(JSON.parse(wire) as Object).messages)),8);
+    await this.compare('page15',(n:boolean):string => sig(new HistoryCase(n).prepend(first, small)),6);
+    await this.compare('longOpen',(n:boolean):string => sig(new HistoryCase(n).read(long)));
+    await this.compare('longHot',(n:boolean):string => sig((n ? rust : js).read(long)));
+    await this.compare('longPage',(n:boolean):string => sig((n ? rust : js).prepend(history,page)));
+    await this.compare('stream769',(n:boolean):string => replay(stream,n,false));
+    await this.compare('mixed129',(n:boolean):string => replay(mixed,n,true));
+    await this.compare('code181',(n:boolean):string => replay(code,n,true));
+    await this.compare('longUpdate',(n:boolean):string => {
+      const data = (n ? rust : js).update(history,refresh);
+      return sig(data) + data[data.length-1].text;
+    });
+    await this.compare('ordered769',(n:boolean):string => replay(stream,n,false,true));
+    this.label = '离线对照已完成';
+    console.info('StarlyAB '+this.run+' done');
+  }
+
+  build() {
+    Column({space: 16}) {
+      Text('Starly').fontSize(25).fontWeight(FontWeight.Medium)
+      Text(this.label).fontSize(16).fontColor('#465181')
+      Text('仅使用合成数据，不连接电脑').fontSize(13).fontColor('#767A89')
+    }.justifyContent(FlexAlign.Center).width('100%').height('100%').backgroundColor('#F7F8FD')
+  }
+}

@@ -4,6 +4,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY starly_gateway.py ./
+COPY backup.py ./
 
 ENV STARLY_GATEWAY_HOST=0.0.0.0
 ENV STARLY_GATEWAY_PORT=8780

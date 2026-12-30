@@ -5,3 +5,5 @@ pystray==0.19.5
 pyinstaller==6.21.0
 cryptography==45.0.7
 watchdog==6.0.0
+markdown-it-py==4.2.0
+pypdfium2==5.15.2

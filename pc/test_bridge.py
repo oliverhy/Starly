@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import closing
 import base64
 import ctypes
 import io
@@ -15,6 +16,8 @@ from unittest import mock
 
 from PIL import Image
 
+from pc.gateway_crypto import GatewayCrypto, generate_device_identity
+from pc.gateway_client import GatewayRelayConnection
 from pc.starly_bridge import (BridgeApp, BridgeConfig, BridgeServer, CODEX_COMPOSER_FOCUS_SCRIPT,
                               CODEX_COMPOSER_SETTINGS_SCRIPT,
                               DEFAULT_DISCOVERY_PORT, DISCOVERY_PROTOCOL_VERSION,
@@ -22,10 +25,11 @@ from pc.starly_bridge import (BridgeApp, BridgeConfig, BridgeServer, CODEX_COMPO
                               WindowsInput, desktop_effort_labels,
                               desktop_model_labels, desktop_permission_labels,
                               desktop_speed_labels, find_available_port,
-                              format_paired_devices, normalize_approval,
+                              format_paired_devices, normalize_approval, paired_device_rows,
                               normalize_gateway_url)
 from pc.codex_client import (SNAPSHOT_STATUS_RECONCILE_LIMIT, SNAPSHOT_THREAD_LIMIT,
                              CodexAppServerClient, _item_content,
+                             _recent_rollout_activities,
                              _reset_rollout_history_index_cache,
                              normalize_snapshot, normalize_thread, read_rollout_thread_detail,
                              read_thread_goal)
@@ -41,6 +45,315 @@ class FakeConnection:
 
 
 class BridgeProtocolTests(unittest.TestCase):
+    def test_remove_public_phone_closes_only_its_lan_connection_and_denies_reconnect(self) -> None:
+        async def exercise() -> None:
+            config = BridgeConfig(token="local-test-token")
+            config.save = mock.Mock()
+            server = BridgeServer(config, queue.Queue())
+            target_id = "phone-selected"
+            server.gateway_client = mock.Mock(revoke_phone=mock.AsyncMock(return_value=True))
+            selected = mock.Mock(close=mock.AsyncMock())
+            other = mock.Mock(close=mock.AsyncMock())
+            server.lan_phone_connections = {selected: target_id, other: "phone-other"}
+            await server._remove_paired_phone(target_id, public=True)
+            server.gateway_client.revoke_phone.assert_awaited_once_with(target_id)
+            config.save.assert_called_once()
+            selected.close.assert_awaited_once_with(code=4003, reason="pairing revoked")
+            other.close.assert_not_awaited()
+            self.assertEqual(config.revoked_phone_ids, {target_id})
+            self.assertEqual(server.event_queue.get_nowait(), ("gateway_phone_removed", target_id))
+            reconnect = mock.Mock(
+                remote_address=("192.168.2.11", 12345),
+                request=mock.Mock(path=f"/?token={config.token}&deviceId={target_id}"),
+                close=mock.AsyncMock(), send=mock.AsyncMock())
+            await server._handle_client(reconnect)
+            reconnect.close.assert_awaited_once_with(code=4003, reason="pairing revoked")
+            reconnect.send.assert_not_awaited()
+        asyncio.run(exercise())
+
+    def test_remove_phone_ui_requires_selection_confirmation_and_gateway(self) -> None:
+        app = BridgeApp.__new__(BridgeApp)
+        app.root = mock.Mock()
+        app.gateway_devices = {"phone-select": {"displayName": "备用手机", "online": False}}
+        app.paired_devices_tree = mock.Mock()
+        app.paired_devices_tree.selection.return_value = ("phone-select",)
+        app.paired_devices_tree.set.return_value = "备用手机"
+        app.server = mock.Mock()
+        app.removing_phone_id = ""
+        app.remove_phone_button = mock.Mock()
+        app.rename_phone_button = mock.Mock()
+
+        with mock.patch("pc.starly_bridge.messagebox.showinfo") as info, mock.patch(
+                "pc.starly_bridge.messagebox.askyesno", return_value=False) as confirm:
+            app.gateway_online = False
+            app._remove_selected_phone()
+            info.assert_called_once()
+            confirm.assert_not_called()
+            app.server.remove_paired_phone.assert_not_called()
+
+            app.gateway_online = True
+            app._remove_selected_phone()
+            app.server.remove_paired_phone.assert_not_called()
+            confirm.return_value = True
+            app._remove_selected_phone()
+            app.server.remove_paired_phone.assert_called_once_with("phone-select", public=True)
+            self.assertEqual(app.removing_phone_id, "phone-select")
+
+    def test_local_phone_name_is_shared_across_routes_without_merging_distinct_ids(self) -> None:
+        selected = "phone-same-device"
+        other = "phone-other-device"
+        names = {selected: "主力手机"}
+        gateway = {selected: {"displayName": "旧网关名称", "online": False}}
+        self.assertEqual(paired_device_rows({selected}, {}, names),
+                         [(selected, "主力手机", "局域网在线")])
+        self.assertEqual(paired_device_rows(set(), gateway, names),
+                         [(selected, "主力手机", "公网已配对（离线）")])
+        rows = paired_device_rows({selected, other}, gateway, names)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([row for row in rows if row[0] == selected], [
+            (selected, "主力手机", "局域网在线 · 公网已配对（离线）")])
+        self.assertEqual([row[1] for row in rows if row[0] == other], [other])
+
+    def test_rename_existing_offline_phone_never_calls_gateway_or_repairs(self) -> None:
+        app = BridgeApp.__new__(BridgeApp)
+        app.config = BridgeConfig()
+        app.config.save = mock.Mock()
+        app.root = mock.Mock()
+        app.server = mock.Mock()
+        app.paired_devices_tree = mock.Mock()
+        app.paired_devices_tree.selection.return_value = ("phone-existing",)
+        app.connected_devices = {"192.168.2.10:12345"}
+        app.gateway_devices = {"phone-existing": {"displayName": "旧名称", "online": False}}
+        app.gateway_online = False
+        app.removing_phone_id = ""
+        app.status_var = mock.Mock()
+        app._refresh_paired_devices = mock.Mock()
+        with mock.patch("pc.starly_bridge.simpledialog.askstring",
+                        side_effect=[None, "  主力手机  ", ""]) as dialog:
+            app._rename_selected_phone()
+            app.config.save.assert_not_called()
+            app._rename_selected_phone()
+            self.assertEqual(app.config.phone_display_names, {"phone-existing": "主力手机"})
+            app._rename_selected_phone()
+            self.assertEqual(app.config.phone_display_names, {})
+            app.paired_devices_tree.selection.return_value = ("192.168.2.10:12345",)
+            app._rename_selected_phone()
+            self.assertEqual(dialog.call_count, 3, "transient LAN socket addresses are not persisted")
+        self.assertEqual(app.config.save.call_count, 2)
+        self.assertEqual(app.server.mock_calls, [])
+
+    def test_device_name_reports_follow_authenticated_connection_and_manual_override(self) -> None:
+        async def exercise() -> None:
+            device = "phone-auto-test"
+            config = BridgeConfig(gateway_verified_peer_keys={device: "verified-key"},
+                                  gateway_peer_public_keys={device: "verified-key"},
+                                  phone_display_names={device: "主力机"})
+            config.save = mock.Mock()
+            server = BridgeServer(config, queue.Queue())
+            server._send_codex_queue_snapshot = mock.AsyncMock()
+            lan = FakeConnection()
+            server.lan_phone_connections[lan] = device
+            forged_id = "phone-other-id"
+            report = {"type": "codex_queue_snapshot_request", "id": "req",
+                      "phoneDisplayName": "设备名称测试", "deviceId": forged_id}
+            await server._handle_message(lan, json.dumps(report))
+            await server._handle_message(lan, json.dumps(report))
+            self.assertEqual(config.reported_phone_names, {device: "设备名称测试"})
+            config.save.assert_called_once()
+            self.assertEqual(server._send_codex_queue_snapshot.await_count, 2)
+            gateway = GatewayRelayConnection(mock.Mock(), device)
+            server._accept_phone_display_name(gateway, "公网设备名称测试")
+            self.assertEqual(config.reported_phone_names, {device: "公网设备名称测试"})
+            self.assertEqual(paired_device_rows({device}, {}, config.phone_display_names,
+                                               config.reported_phone_names)[0][1], "主力机")
+            config.set_phone_display_name(device, "")
+            self.assertEqual(paired_device_rows({device}, {}, config.phone_display_names,
+                                               config.reported_phone_names)[0][1], "公网设备名称测试")
+            self.assertEqual(paired_device_rows(set(), {device: {"online": True}},
+                                               config.phone_display_names, config.reported_phone_names)[0][1],
+                             "公网设备名称测试")
+            server._accept_phone_display_name(GatewayRelayConnection(mock.Mock(), forged_id), "忽略")
+            server._accept_phone_display_name(FakeConnection(), "忽略")
+            server._accept_phone_display_name(lan, "不允许\n折行")
+            config.revoked_phone_ids.add(device)
+            server._accept_phone_display_name(gateway, "已撤销的设备名")
+            self.assertEqual(config.reported_phone_names, {device: "公网设备名称测试"})
+            log_entries = []
+            while not server.event_queue.empty():
+                log_entries.append(server.event_queue.get_nowait())
+            self.assertNotIn("设备名称测试", str(log_entries))
+        asyncio.run(exercise())
+
+    def test_lan_invitation_is_sealed_for_the_pairing_client(self) -> None:
+        async def exercise() -> None:
+            server = BridgeServer.__new__(BridgeServer)
+            server.config = mock.Mock(gateway_url="wss://gateway.example/ws")
+            server.lan_public_invites = {}
+            private_key, public_key = generate_device_identity()
+
+            async def respond(message: dict[str, object]) -> None:
+                self.assertEqual(message["lanPublicKey"], public_key)
+                await server._handle_gateway_control({
+                    "type": "gateway_pairing_created", "lanRequestId": message["lanRequestId"],
+                    "sessionId": "test-session", "secret": "test-secret", "expiresAt": 30,
+                })
+
+            server.gateway_client = mock.Mock(send_control=respond, supports_lan_pairing_invite=True)
+            invitation = await server.create_lan_public_invitation(public_key)
+            self.assertEqual(set(invitation), {"publicInvite", "publicInviteKey"})
+            self.assertNotIn("test-secret", json.dumps(invitation))
+            envelope = invitation["publicInvite"]
+            sender = envelope["senderDeviceId"]
+            recipient = GatewayCrypto("x" * 32, "starly-lan-invite-v1", "recipient",
+                                      private_key=private_key,
+                                      peer_public_keys={sender: invitation["publicInviteKey"]})
+            self.assertEqual(recipient.decrypt(envelope)["secret"], "test-secret")
+            self.assertFalse(server.lan_public_invites)
+
+        asyncio.run(exercise())
+
+    def test_phone_resource_is_opaque_and_downloads_registered_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            attachment = Path(temp_dir) / "report.txt"
+            attachment.write_bytes(b"hello resource")
+            server = BridgeServer(BridgeConfig(token="test-secret"), queue.Queue())
+            detail = {
+                "id": "thread-1",
+                "messages": [{
+                    "id": "message-1", "role": "assistant", "text": "报告",
+                    "images": [], "resources": [{
+                        "kind": "file", "title": "报告", "name": attachment.name,
+                        "mimeType": "text/plain", "size": attachment.stat().st_size,
+                        "localPath": str(attachment),
+                    }],
+                }],
+            }
+
+            phone_detail = server._phone_thread_detail(detail)
+            resource = phone_detail["messages"][0]["resources"][0]
+            self.assertNotIn("localPath", resource)
+            self.assertTrue(resource["downloadable"])
+            self.assertEqual(len(resource["resourceId"]), 32)
+
+            connection = FakeConnection()
+            asyncio.run(server._send_codex_resource(
+                connection, resource["resourceId"], "request-1"))
+            response = json.loads(connection.messages[-1])
+            self.assertEqual(response["type"], "codex_resource")
+            self.assertEqual(response["id"], "request-1")
+            self.assertEqual(base64.b64decode(response["data"]), b"hello resource")
+
+    def test_lan_rate_limit_is_per_operation_and_correlates_rejection(self) -> None:
+        server = BridgeServer.__new__(BridgeServer)
+
+        class Config:
+            token = "1234567890abcdef"
+            revoked_phone_ids = frozenset()
+
+        class Request:
+            path = "/?token=1234567890abcdef&deviceId=phone-rate-limit-test"
+
+        class Connection(FakeConnection):
+            remote_address = ("192.168.100.14", 46699)
+            request = Request()
+
+            def __init__(self, incoming: list[str]) -> None:
+                super().__init__()
+                self.incoming = iter(incoming)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self) -> str:
+                try:
+                    return next(self.incoming)
+                except StopIteration:
+                    raise StopAsyncIteration from None
+
+            async def close(self, **_kwargs) -> None:
+                return None
+
+        incoming = [json.dumps(item) for item in [
+            {"type": "codex_snapshot_request", "id": "snapshot-1"},
+            {"type": "codex_image_send", "id": "image-1"},
+            {"type": "codex_image_send", "id": "image-2"},
+        ]]
+        connection = Connection(incoming)
+        handled: list[str] = []
+        sent: list[dict[str, object]] = []
+
+        async def handle(_connection, packet: dict) -> None:
+            handled.append(str(packet.get("id", "")))
+
+        async def send_json(_connection, message: dict[str, object]) -> None:
+            sent.append(message)
+
+        server.config = Config()
+        server.event_queue = queue.Queue()
+        server.connections = set()
+        server._handle_message = handle
+        server._send_json = send_json
+        server._send_codex_snapshot = mock.AsyncMock()
+        server._send_codex_queue_snapshot = mock.AsyncMock()
+
+        with mock.patch("pc.starly_bridge.LAN_MESSAGE_MIN_INTERVAL_SECONDS", 60.0):
+            asyncio.run(server._handle_client(connection))
+
+        self.assertEqual(handled, ["image-1", "snapshot-1"])
+        errors = [item for item in sent if item.get("type") == "error"]
+        self.assertEqual(errors, [{
+            "type": "error", "id": "image-2", "message": "操作过于频繁",
+            "operation": "codex_image_send",
+        }])
+
+    def test_server_rediscovers_executable_after_desktop_update(self) -> None:
+        async def run() -> None:
+            for initial in (None, Path("old/codex.exe")):
+                with self.subTest(initial=initial), mock.patch(
+                        "pc.codex_client.find_codex_executable",
+                        side_effect=[initial, Path("new/codex.exe")]) as discover:
+                    client = CodexAppServerClient()
+                    process = mock.Mock(returncode=None, wait=mock.AsyncMock())
+                    with mock.patch("pc.codex_client.asyncio.create_subprocess_exec",
+                                    new_callable=mock.AsyncMock, return_value=process) as spawn, \
+                            mock.patch.object(client, "_reader_loop", new_callable=mock.AsyncMock), \
+                            mock.patch.object(client, "_drain_stderr", new_callable=mock.AsyncMock), \
+                            mock.patch.object(client, "request", new_callable=mock.AsyncMock), \
+                            mock.patch.object(client, "_write", new_callable=mock.AsyncMock):
+                        await client.start()
+                        self.assertEqual(spawn.call_args.args[0], str(Path("new/codex.exe")))
+                        await client.start()  # A live process must not be restarted.
+                        self.assertEqual(discover.call_count, 2)
+                        self.assertEqual(spawn.call_count, 1)
+                        await client.stop()
+        asyncio.run(run())
+
+    def test_server_retries_version_removed_during_launch(self) -> None:
+        async def run() -> None:
+            for failures in (1, 2):
+                with self.subTest(failures=failures), mock.patch(
+                        "pc.codex_client.find_codex_executable",
+                        side_effect=[Path("cached.exe"), Path("old.exe"), Path("new.exe")]):
+                    client = CodexAppServerClient()
+                    process = mock.Mock(returncode=None, wait=mock.AsyncMock())
+                    results = [FileNotFoundError(), process if failures == 1 else FileNotFoundError()]
+                    with mock.patch("pc.codex_client.asyncio.create_subprocess_exec",
+                                    new_callable=mock.AsyncMock, side_effect=results) as spawn, \
+                            mock.patch.object(client, "_reader_loop", new_callable=mock.AsyncMock), \
+                            mock.patch.object(client, "_drain_stderr", new_callable=mock.AsyncMock), \
+                            mock.patch.object(client, "request", new_callable=mock.AsyncMock), \
+                            mock.patch.object(client, "_write", new_callable=mock.AsyncMock):
+                        if failures == 1:
+                            await client.start()
+                            self.assertEqual(client.executable, Path("new.exe"))
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "正在更新"):
+                                await client.start()
+                            self.assertIsNone(client.process)
+                        self.assertEqual(spawn.call_count, 2)
+                        await client.stop()
+        asyncio.run(run())
+
     @staticmethod
     async def _append_async(target: list[dict[str, object]],
                             message: dict[str, object]) -> None:
@@ -78,7 +391,8 @@ class BridgeProtocolTests(unittest.TestCase):
     def test_phone_thread_detail_includes_goal_without_logging_objective(self) -> None:
         goal = {"goalId": "goal-1", "objective": "敏感目标正文", "status": "active"}
         with mock.patch("pc.starly_bridge.read_thread_goal", return_value=goal):
-            payload = BridgeServer._phone_thread_detail({
+            server = BridgeServer(BridgeConfig(token="test-secret"), queue.Queue())
+            payload = server._phone_thread_detail({
                 "id": "019fda4e-1111-7222-8333-123456789abc", "messages": []})
 
         self.assertEqual(payload["goal"], goal)
@@ -133,12 +447,12 @@ class BridgeProtocolTests(unittest.TestCase):
             self.assertFalse(backup_path.exists())
 
     def test_paired_device_summary_includes_gateway_online_and_offline_phones(self) -> None:
-        summary = format_paired_devices({"192.168.2.71:37287"}, {
+        summary = format_paired_devices({"192.168.100.15:37287"}, {
             "phone-1": {"displayName": "新手机", "online": True},
             "phone-2": {"displayName": "备用手机", "online": False},
         })
         self.assertIn("已配对 3 部手机 · 在线 2 部", summary)
-        self.assertIn("192.168.2.71:37287 · 局域网在线", summary)
+        self.assertIn("192.168.100.15:37287 · 局域网在线", summary)
         self.assertIn("新手机 · 公网在线", summary)
         self.assertIn("备用手机 · 公网已配对（离线）", summary)
 
@@ -335,7 +649,8 @@ class BridgeProtocolTests(unittest.TestCase):
         server = BridgeServer.__new__(BridgeServer)
 
         class FakeInput:
-            def type_text(self, text: str, submit_mode: str) -> tuple[bool, str]:
+            def type_text(self, text: str, submit_mode: str, target: str) -> tuple[bool, str]:
+                assert target == "focused"
                 self.received = (text, submit_mode)
                 return True, "submitted"
 
@@ -488,7 +803,7 @@ class BridgeProtocolTests(unittest.TestCase):
                                timeout: float = 15) -> dict[str, object]:
             nonlocal failures
             _ = timeout
-            if method == "account/rateLimits/read" and failures == 0:
+            if method == "thread/list" and failures == 0:
                 failures += 1
                 raise TimeoutError()
             if method == "thread/list":
@@ -505,6 +820,88 @@ class BridgeProtocolTests(unittest.TestCase):
 
         self.assertTrue(snapshot["available"])
         self.assertEqual(stops, 1)
+
+    def test_optional_snapshot_failures_keep_tasks_without_restarting(self) -> None:
+        for endpoint in ("account/usage/read", "account/rateLimits/read", "model/list"):
+            with self.subTest(endpoint=endpoint):
+                client = CodexAppServerClient()
+                client.stop = mock.AsyncMock()
+
+                async def request(method, params=None, timeout=15):
+                    if method == endpoint:
+                        raise RuntimeError('401 token_expired private-response-body')
+                    if method == "thread/list":
+                        return {"data": [{"id": "task-1", "status": {"type": "idle"}}]}
+                    if method == "model/list":
+                        return {"data": [{"model": "test-model"}]}
+                    return {"rateLimits": {"primary": {"usedPercent": 34},
+                                           "rateLimitResetCredits": {"credits": []}}}
+
+                client.request = request
+                snapshot = asyncio.run(client.snapshot())
+                self.assertTrue(snapshot["available"])
+                self.assertEqual([t["id"] for t in snapshot["threads"]], ["task-1"])
+                self.assertIn("登录凭据已过期", snapshot["warning"])
+                self.assertNotIn("private-response-body", snapshot["warning"])
+                self.assertEqual(snapshot["error"], "")
+                self.assertEqual(snapshot["quota"]["remainingPercent"],
+                                 -1 if endpoint == "account/rateLimits/read" else 66)
+                if endpoint != "model/list":
+                    self.assertEqual(snapshot["models"][0]["model"], "test-model")
+                client.stop.assert_not_awaited()
+
+    def test_snapshot_optional_failure_recovers_and_clears_warning(self) -> None:
+        client = CodexAppServerClient()
+        responses = {"data": []}
+        client.request = mock.AsyncMock(return_value=responses)
+        async def exercise():
+            with mock.patch.object(client, "request", side_effect=RuntimeError("401 token_expired")), \
+                    mock.patch.object(client, "stop", new_callable=mock.AsyncMock):
+                failed = await client.snapshot()
+            recovered = await client.snapshot()
+            return failed, recovered
+        failed, recovered = asyncio.run(exercise())
+        self.assertFalse(failed["available"])
+        self.assertIn("登录凭据已过期", failed["error"])
+        self.assertTrue(recovered["available"])
+        self.assertEqual(recovered["threads"], [])
+        self.assertEqual(recovered["warning"], "")
+
+    def test_snapshot_task_failure_during_active_turn_does_not_restart(self) -> None:
+        client = CodexAppServerClient()
+        client.thread_status["running-task"] = "active"
+        client.stop = mock.AsyncMock()
+        client.request = mock.AsyncMock(side_effect=TimeoutError())
+        snapshot = asyncio.run(client.snapshot())
+        self.assertFalse(snapshot["available"])
+        self.assertIn("任务列表读取超时", snapshot["error"])
+        client.stop.assert_not_awaited()
+
+    def test_snapshot_rejects_missing_or_failed_task_list(self) -> None:
+        for archived in (False, True):
+            with self.subTest(archived=archived):
+                client = CodexAppServerClient()
+                client.stop = mock.AsyncMock()
+                async def request(method, params=None, timeout=15):
+                    if method == "thread/list":
+                        if bool(params.get("archived")) == archived:
+                            return {}  # Missing data is not a successful empty list.
+                        return {"data": []}
+                    return {}
+                client.request = request
+                snapshot = asyncio.run(client.snapshot(include_archived=archived))
+                self.assertFalse(snapshot["available"])
+                self.assertIn("任务列表", snapshot["error"])
+
+    def test_missing_quota_is_unknown_not_full_or_zero_resets(self) -> None:
+        quota = normalize_snapshot({}, {}, {"data": []})["quota"]
+        self.assertEqual(quota["remainingPercent"], -1)
+        self.assertEqual(quota["resetCredits"], -1)
+        quota = normalize_snapshot({"rateLimits": {
+            "primary": {"usedPercent": 100},
+            "rateLimitResetCredits": {"credits": []}}}, {}, {"data": []})["quota"]
+        self.assertEqual(quota["remainingPercent"], 0)
+        self.assertEqual(quota["resetCredits"], 0)
 
     def test_codex_snapshot_can_merge_archived_tasks(self) -> None:
         client = CodexAppServerClient()
@@ -599,7 +996,7 @@ class BridgeProtocolTests(unittest.TestCase):
                                timeout: float = 15) -> dict[str, object]:
             _ = timeout
             calls.append(method)
-            return {"thread": {
+            thread = {
                 "id": "thread-1", "status": {"type": "idle"},
                 "turns": [{
                     "id": "turn-1", "status": "completed", "startedAt": 10,
@@ -607,17 +1004,20 @@ class BridgeProtocolTests(unittest.TestCase):
                     "items": [{"id": "item-1", "type": "agentMessage",
                                "text": "原生实时回复"}],
                 }],
-            }}
+            }
+            if method == "thread/turns/list":
+                return {"data": thread["turns"], "nextCursor": None}
+            return {"thread": thread}
 
         client.request = fake_request
         detail = asyncio.run(client.thread_detail("thread-1"))
 
-        self.assertEqual(calls, ["thread/read"])
+        self.assertEqual(calls, ["thread/read", "thread/turns/list"])
         self.assertEqual(detail["messages"][0]["text"], "原生实时回复")
         self.assertEqual(detail["messages"][0]["id"], "item-1")
 
     def test_native_and_rollout_views_share_codex_item_id(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         item_id = "msg_shared_assistant_1"
         client = CodexAppServerClient()
         native = client._normalize_thread_detail({
@@ -655,6 +1055,56 @@ class BridgeProtocolTests(unittest.TestCase):
         assert persisted is not None
         self.assertEqual(native["messages"][0]["id"], item_id)
         self.assertEqual(persisted["messages"][0]["id"], item_id)
+
+    def test_rollout_prefers_latest_valid_continuation_file(self) -> None:
+        thread_id = "01900000-1111-7222-8333-00000000002e"
+        segment_id = "019f5e51-1111-7222-8333-444444444444"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            session_dir = Path(temp_dir) / "sessions" / "2026" / "09" / "12"
+            session_dir.mkdir(parents=True)
+            initial = session_dir / f"rollout-initial-{thread_id}.jsonl"
+            continuation = session_dir / \
+                f"rollout-continuation-{thread_id}_{segment_id}.jsonl"
+            wrong_owner = session_dir / \
+                f"rollout-wrong-{thread_id}_ffffffff-ffff-ffff-ffff-ffffffffffff.jsonl"
+            initial.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in [
+                {"timestamp": "2026-09-12T01:00:00Z", "type": "session_meta",
+                 "payload": {"id": thread_id, "session_id": thread_id}},
+                {"timestamp": "2026-09-12T01:00:01Z", "type": "response_item",
+                 "payload": {"type": "message", "role": "user", "content": [
+                     {"type": "input_text", "text": "<environment_context>ignored"}]}},
+                {"timestamp": "2026-09-12T01:00:02Z", "type": "event_msg",
+                 "payload": {"type": "turn_aborted", "turn_id": "turn-old"}},
+            ]) + "\n", encoding="utf-8")
+            continuation.write_text("\n".join(
+                json.dumps(item, ensure_ascii=False) for item in [
+                    {"timestamp": "2026-09-12T02:00:00Z", "type": "session_meta",
+                     "payload": {"id": thread_id, "session_id": thread_id}},
+                    {"timestamp": "2026-09-12T02:00:01Z", "type": "response_item",
+                     "payload": {"type": "message", "role": "assistant",
+                                 "id": "msg-continuation", "content": [
+                                     {"type": "output_text", "text": "分段中的真实回复"}]}},
+                    {"timestamp": "2026-09-12T02:00:02Z", "type": "event_msg",
+                     "payload": {"type": "task_complete", "turn_id": "turn-new"}},
+                ]) + "\n", encoding="utf-8")
+            wrong_owner.write_text(json.dumps({
+                "timestamp": "2026-09-12T03:00:00Z", "type": "session_meta",
+                "payload": {"id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                            "session_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"},
+            }) + "\n", encoding="utf-8")
+            os.utime(initial, (10, 10))
+            os.utime(continuation, (20, 20))
+            os.utime(wrong_owner, (30, 30))
+
+            _reset_rollout_history_index_cache()
+            with mock.patch.dict(os.environ, {"CODEX_HOME": temp_dir}):
+                detail = read_rollout_thread_detail(thread_id)
+            _reset_rollout_history_index_cache()
+
+        assert detail is not None
+        self.assertEqual([item["text"] for item in detail["messages"]],
+                         ["分段中的真实回复"])
+        self.assertEqual(detail["status"], "idle")
 
     def test_queue_send_refuses_to_steer_an_active_turn(self) -> None:
         client = CodexAppServerClient()
@@ -711,7 +1161,7 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(settings["sandboxPolicy"], {"type": "dangerFullAccess"})
 
     def test_codex_history_preserves_remote_images(self) -> None:
-        role, text, images = _item_content({
+        role, text, images, resources = _item_content({
             "type": "userMessage",
             "content": [
                 {"type": "text", "text": "看看这张图"},
@@ -723,13 +1173,114 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(images, ["https://example.com/test.png"])
 
     def test_codex_history_extracts_markdown_images(self) -> None:
-        role, text, images = _item_content({
+        role, text, images, resources = _item_content({
             "type": "agentMessage",
             "text": "结果如下：![预览](https://example.com/result.png)",
         })
         self.assertEqual(role, "assistant")
         self.assertEqual(text, "结果如下：预览")
         self.assertEqual(images, ["https://example.com/result.png"])
+        self.assertEqual(resources[0]["kind"], "web")
+        self.assertEqual(resources[0]["url"], "https://example.com/result.png")
+
+    def test_codex_history_preserves_literal_code_and_extracts_only_prose_resources(self) -> None:
+        source = ("`[example](https://example.com/inline)`\n\n"
+                  "```markdown\n![example](https://example.com/code.png)\n"
+                  "[text](https://example.com/code)\n```\n\n"
+                  "[report](https://example.com/report)")
+        role, text, images, resources = _item_content({
+            "type": "agentMessage", "text": source,
+        })
+        self.assertEqual(role, "assistant")
+        self.assertEqual(text, source.replace("[report](https://example.com/report)", "report"))
+        self.assertEqual(images, [])
+        self.assertEqual([item["url"] for item in resources], ["https://example.com/report"])
+
+    def test_codex_history_preserves_unfinished_streaming_code_fence(self) -> None:
+        source = "前文\n\n~~~js\nconst link = 'https://example.com';\n"
+        _, text, images, resources = _item_content({"type": "agentMessage", "text": source})
+        self.assertEqual(text, source.strip())
+        self.assertEqual(images, [])
+        self.assertEqual(resources, [])
+
+    def test_codex_history_extracts_web_and_local_file_resources(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            report = Path(temp_dir) / "result.csv"
+            report.write_text("value\n1\n", encoding="utf-8")
+            role, text, images, resources = _item_content({
+                "type": "agentMessage",
+                "text": f"[查看网页](https://example.com/report) [下载结果](<{report}>)",
+            })
+
+        self.assertEqual(role, "assistant")
+        self.assertEqual(text, "查看网页 下载结果")
+        self.assertEqual(images, [])
+        self.assertEqual([item["kind"] for item in resources], ["web", "file"])
+        self.assertEqual(resources[0]["url"], "https://example.com/report")
+        self.assertEqual(Path(resources[1]["localPath"]).name, "result.csv")
+
+    def test_source_references_keep_line_and_use_opaque_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source file.ets"
+            source.write_text("first\nsecond\nthird\n", encoding="utf-8")
+            link = source.as_posix()
+            text = f"[源码](<{link}:2>)、[另一个位置](<{link}:3:1>)"
+            role, cleaned, images, resources = _item_content({
+                "type": "agentMessage", "text": text,
+            })
+            self.assertEqual(role, "assistant")
+            self.assertEqual(cleaned, "源码、另一个位置")
+            self.assertEqual(images, [])
+            self.assertEqual([r["line"] for r in resources], [2, 3])
+            self.assertEqual([Path(r["localPath"]) for r in resources], [source, source])
+            server = BridgeServer(BridgeConfig(token="test-secret"), queue.Queue())
+            rendered = [server._phone_resource(resource) for resource in resources]
+            self.assertTrue(all(item is not None for item in rendered))
+            self.assertNotEqual(rendered[0]["resourceId"], rendered[1]["resourceId"])
+            self.assertEqual([item["line"] for item in rendered], [2, 3])
+            self.assertTrue(all("localPath" not in item for item in rendered))
+            connection = FakeConnection()
+            asyncio.run(server._send_codex_resource(connection, rendered[0]["resourceId"], "req"))
+            self.assertEqual(base64.b64decode(json.loads(connection.messages[-1])["data"]),
+                             source.read_bytes())
+
+    def test_source_reference_supports_file_uri_and_missing_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "hello source.py"
+            source.write_text("print('ok')\n", encoding="utf-8")
+            role, text, _, resources = _item_content({
+                "type": "agentMessage", "text": f"[源码](<{source.as_uri()}#L17>)",
+            })
+            self.assertEqual((role, text), ("assistant", "源码"))
+            self.assertEqual(resources[0]["line"], 17)
+            self.assertEqual(Path(resources[0]["localPath"]), source)
+            missing = source.with_name("missing.py")
+            _, text, _, resources = _item_content({
+                "type": "agentMessage", "text": f"[缺失](<{missing}:4>)",
+            })
+            self.assertEqual(text, "缺失")
+            self.assertEqual(resources[0]["unavailableReason"], "missing")
+            self.assertNotIn(str(missing), json.dumps(resources, ensure_ascii=False))
+
+    def test_codex_history_preserves_structured_resource_links(self) -> None:
+        role, text, images, resources = _item_content({
+            "type": "agentMessage",
+            "content": [{
+                "type": "resource_link",
+                "name": "查看报告",
+                "uri": "https://example.com/report.html",
+                "mimeType": "text/html",
+            }],
+        })
+
+        self.assertEqual(role, "assistant")
+        self.assertEqual(text, "")
+        self.assertEqual(images, [])
+        self.assertEqual(resources, [{
+            "kind": "web",
+            "title": "查看报告",
+            "url": "https://example.com/report.html",
+        }])
 
     @unittest.skipUnless(os.name == "nt", "Windows Markdown path compatibility test")
     def test_codex_history_extracts_slash_prefixed_windows_image(self) -> None:
@@ -737,7 +1288,7 @@ class BridgeProtocolTests(unittest.TestCase):
             image_path = Path(temp_dir) / "result image.png"
             Image.new("RGB", (24, 16), "#4477AA").save(image_path)
             markdown_path = "/" + image_path.as_posix()
-            role, text, images = _item_content({
+            role, text, images, resources = _item_content({
                 "type": "agentMessage",
                 "text": f"最终截图：![预览](<{markdown_path}>)",
             })
@@ -746,9 +1297,11 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(text, "最终截图：预览")
         self.assertEqual(len(images), 1)
         self.assertTrue(images[0].startswith("data:image/jpeg;base64,"))
+        self.assertEqual(resources[0]["kind"], "image")
+        self.assertEqual(Path(resources[0]["localPath"]).name, "result image.png")
 
     def test_rollout_exposes_generated_image_as_paginated_message(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             session_dir = Path(temp_dir) / "sessions" / "2026" / "07" / "15"
             session_dir.mkdir(parents=True)
@@ -777,10 +1330,10 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(detail["messages"][0]["text"], "生成的图片")
         self.assertTrue(detail["messages"][0]["images"][0].startswith(
             "data:image/jpeg;base64,"))
-        self.assertIn("图片生成完成", [item["title"] for item in detail["activities"]])
+        self.assertEqual(detail["activities"], [], "generated images are shown once in chat")
 
     def test_rollout_exposes_view_image_tool_output_as_message(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             session_dir = Path(temp_dir) / "sessions" / "2026" / "07" / "15"
             session_dir.mkdir(parents=True)
@@ -810,16 +1363,156 @@ class BridgeProtocolTests(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"CODEX_HOME": temp_dir}):
                 detail = read_rollout_thread_detail(thread_id)
+                assert detail is not None
+                self.assertEqual(len(detail["messages"]), 1)
+                item = detail["messages"][0]
+                self.assertEqual(item["text"], "已查看 1 张图像")
+                self.assertEqual(item["role"], "activity")
+                self.assertEqual(item["activityStatus"], "completed")
+                self.assertEqual(item["images"], [])
+                self.assertEqual(len(item["resources"]), 1)
+                server = BridgeServer(BridgeConfig(token="test-secret"), queue.Queue())
+                phone = server._phone_thread_detail(detail)
+                encoded = json.dumps(phone, ensure_ascii=False)
+                self.assertNotIn(data_url, encoded)
+                self.assertNotIn("rolloutPath", encoded)
+                self.assertNotIn(str(rollout), encoded)
+                resource = phone["messages"][0]["resources"][0]
+                connection = FakeConnection()
+                self.assertTrue(resource["hasThumbnail"])
+                request = {"threadId": thread_id, "version": resource["version"], "previewMode": "thumbnail"}
+                for bad in ({"threadId": "other"}, {"version": "stale"}, {"previewMode": "range"}):
+                    asyncio.run(server._send_codex_resource(connection, resource["resourceId"], "bad",
+                                                            preview={**request, **bad}))
+                    self.assertEqual(json.loads(connection.messages[-1])["type"], "error")
+                asyncio.run(server._send_codex_resource(connection, resource["resourceId"], "thumb", preview=request))
+                small = json.loads(connection.messages[-1])
+                self.assertEqual(small["previewMode"], "thumbnail")
+                self.assertEqual(small["total"], len(output.getvalue()))
+                with mock.patch.object(BridgeServer, "_decode_rollout_image", side_effect=AssertionError("decoded twice")):
+                    asyncio.run(server._send_codex_resource(connection, resource["resourceId"], "cached", preview=request))
+                    self.assertEqual(json.loads(connection.messages[-1])["data"], small["data"])
+                self.assertEqual(small["mimeType"], "image/jpeg")
+                with Image.open(io.BytesIO(base64.b64decode(small["data"]))) as frame:
+                    self.assertEqual(frame.size, (20, 20))
+                asyncio.run(server._send_codex_resource(connection, resource["resourceId"], "req"))
+                response = json.loads(connection.messages[-1])
+                self.assertEqual(base64.b64decode(response["data"]), output.getvalue())
+                # A rewritten history must not serve different image bytes under an old id.
+                rollout.write_bytes(rollout.read_bytes().replace(b"call-image", b"call-imagE"))
+                asyncio.run(server._send_codex_resource(connection, resource["resourceId"], "req2"))
+                self.assertEqual(json.loads(connection.messages[-1])["type"], "error")
+                asyncio.run(server._send_codex_resource(connection, resource["resourceId"], "stale", preview=request))
+                self.assertEqual(json.loads(connection.messages[-1])["type"], "error")
+                self.assertEqual(detail["activities"], [], "viewed images are shown once in chat")
 
-        assert detail is not None
-        self.assertEqual(len(detail["messages"]), 1)
-        self.assertEqual(detail["messages"][0]["text"], "查看的图片")
-        self.assertTrue(detail["messages"][0]["images"][0].startswith(
-            "data:image/jpeg;base64,"))
-        self.assertIn("查看图片", [item["title"] for item in detail["activities"]])
+    def test_timeline_paginates_commands_and_multiple_images_without_tool_input(self) -> None:
+        thread_id = "01900000-1111-7222-8333-00000000002f"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            session_dir = Path(temp_dir) / "sessions" / "2026"
+            session_dir.mkdir(parents=True)
+            image = "data:image/png;base64," + base64.b64encode(b"sample image").decode("ascii")
+            rollout = session_dir / f"rollout-test-{thread_id}.jsonl"
+            records = [
+                {"timestamp": "2026-07-15T01:00:00Z", "type": "session_meta",
+                 "payload": {"session_id": thread_id}},
+                {"timestamp": "2026-07-15T01:00:01Z", "type": "event_msg",
+                 "payload": {"type": "task_started", "turn_id": "t1"}},
+                {"timestamp": "2026-07-15T01:00:02Z", "type": "event_msg",
+                 "payload": {"type": "agent_message", "message": "准备检查", "turn_id": "t1"}},
+                {"timestamp": "2026-07-15T01:00:03Z", "type": "response_item",
+                 "payload": {"type": "custom_tool_call", "call_id": "cmd1", "name": "exec",
+                             "input": "tools.exec_command({password: 'private'})"}},
+                {"timestamp": "2026-07-15T01:00:04Z", "type": "response_item",
+                 "payload": {"type": "custom_tool_call_output", "call_id": "cmd1",
+                             "output": [{"type": "input_text", "text": "secret output"},
+                                        {"type": "input_image", "image_url": image},
+                                        {"type": "input_image", "image_url": image}]}},
+                {"timestamp": "2026-07-15T01:00:05Z", "type": "event_msg",
+                 "payload": {"type": "agent_message", "message": "检查完毕", "turn_id": "t1"}},
+                {"timestamp": "2026-07-15T01:00:06Z", "type": "event_msg",
+                 "payload": {"type": "task_complete", "turn_id": "t1"}},
+            ]
+            rollout.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in records) + "\n",
+                               encoding="utf-8")
+            with mock.patch.dict(os.environ, {"CODEX_HOME": temp_dir}):
+                detail = read_rollout_thread_detail(thread_id, limit=2)
+                assert detail is not None
+                self.assertEqual([m["text"] for m in detail["messages"]], ["已查看 2 张图像", "检查完毕"])
+                self.assertTrue(detail["hasMoreBefore"])
+                older = read_rollout_thread_detail(thread_id, before_message_id=detail["messages"][0]["id"], limit=2)
+                assert older is not None
+                self.assertEqual([m["text"] for m in older["messages"]], ["准备检查", "已运行命令"])
+                combined = json.dumps([detail["messages"], older["messages"]], ensure_ascii=False)
+                self.assertNotIn("private", combined)
+                self.assertNotIn("secret output", combined)
+                self.assertNotIn(image, combined)
+                server = BridgeServer(BridgeConfig(token="test-secret"), queue.Queue())
+                phone = server._phone_thread_detail(detail)
+                resources = phone["messages"][0]["resources"]
+                self.assertEqual(len(resources), 2)
+                self.assertNotEqual(resources[0]["resourceId"], resources[1]["resourceId"])
+                connection = FakeConnection()
+                for resource in resources:
+                    asyncio.run(server._send_codex_resource(connection, resource["resourceId"], "req"))
+                    self.assertEqual(base64.b64decode(json.loads(connection.messages[-1])["data"]), b"sample image")
+
+    def test_native_live_message_keeps_inline_history_and_status(self) -> None:
+        local = {"messages": [
+            {"id": "m1", "role": "assistant", "text": "开始", "timestamp": 10, "turnId": "t"},
+            {"id": "a1", "role": "activity", "text": "已运行命令", "timestamp": 11}],
+            "hasMoreBefore": True}
+        native = {"status": "active", "activeTurnId": "t", "messages": [
+            {"id": "m2", "role": "assistant", "text": "实时内容", "timestamp": 12, "turnId": "t"}]}
+        merged = CodexAppServerClient._merge_native_timeline(native, local)
+        self.assertEqual([m["id"] for m in merged["messages"]], ["m1", "a1", "m2"])
+        self.assertEqual(merged["status"], "active")
+        self.assertTrue(merged["hasMoreBefore"])
+        native["messages"] = [{"id": "m1", "role": "assistant", "text": "开始", "timestamp": 10, "turnId": "t"}]
+        self.assertEqual(len(CodexAppServerClient._merge_native_timeline(native, local)["messages"]), 2)
+
+    def test_mixed_history_keeps_multiple_live_items_and_rollout_cursor(self) -> None:
+        def message(identity: str, timestamp: int) -> dict:
+            return {"id": identity, "role": "assistant", "text": identity,
+                    "timestamp": timestamp, "turnId": "turn"}
+        older = message("rollout-1", 100)
+        newest = message("rollout-2", 106)
+        local = {"messages": [older, newest], "hasMoreBefore": True,
+                 "historyCursor": "rollout:rollout-1"}
+        native = {"messages": [older, message("live-1", 102), newest,
+                               message("live-2", 106), message("live-3", 107)]}
+        merged = CodexAppServerClient._merge_native_timeline(native, local)
+        self.assertEqual([item["id"] for item in merged["messages"]],
+                         ["rollout-1", "live-1", "rollout-2", "live-2", "live-3"])
+        self.assertEqual(merged["historyCursor"], "rollout:rollout-1")
+        self.assertTrue(merged["hasMoreBefore"])
+
+    def test_history_cursor_miss_is_distinct_from_first_page_boundary(self) -> None:
+        detail = {"messages": [{"id": "oldest", "aliases": ["legacy-oldest"]}, {"id": "after"}]}
+        first = CodexAppServerClient._page_thread_detail(detail, "", 1)
+        self.assertEqual(first["historyCursor"], "native:after")
+        valid = CodexAppServerClient._page_thread_detail(detail, "legacy-oldest", 1)
+        self.assertFalse(valid["historyCursorStale"])
+        self.assertFalse(valid["hasMoreBefore"])
+        stale = CodexAppServerClient._page_thread_detail(detail, "different-source", 1)
+        self.assertTrue(stale["historyCursorStale"])
+
+    def test_recent_summary_is_bounded_for_long_running_turns(self) -> None:
+        scanned = 0
+        def records(*_args: object):
+            nonlocal scanned
+            for index in range(5000):
+                scanned += 1
+                yield json.dumps({"timestamp": "2026-07-15T01:00:01Z", "type": "response_item",
+                                  "payload": {"type": "function_call", "name": "exec",
+                                              "call_id": str(index)}}).encode()
+        with mock.patch("pc.codex_client._indexed_reverse_jsonl_lines", side_effect=records):
+            activity = _recent_rollout_activities(Path("unused"), "thread", limit=30)
+        self.assertLessEqual(scanned, 513)
+        self.assertEqual(len(activity), 30)
 
     def test_rollout_exposes_public_activity_without_tool_io_or_encrypted_reasoning(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             session_dir = Path(temp_dir) / "sessions" / "2026" / "07" / "15"
             session_dir.mkdir(parents=True)
@@ -849,17 +1542,17 @@ class BridgeProtocolTests(unittest.TestCase):
                 detail = read_rollout_thread_detail(thread_id)
 
         self.assertIsNotNone(detail)
-        activities = detail["activities"]
-        self.assertEqual([item["title"] for item in activities],
-                         ["思考摘要", "执行本地操作"])
-        encoded = json.dumps(activities, ensure_ascii=False)
+        self.assertEqual(detail["activities"], [])
+        activities = [item for item in detail["messages"] if item.get("role") == "activity"]
+        self.assertEqual([item["text"] for item in activities], ["思考摘要"])
+        encoded = json.dumps(detail, ensure_ascii=False)
         self.assertIn("正在检查消息同步逻辑", encoded)
         self.assertNotIn("hidden-chain", encoded)
         self.assertNotIn("super-secret", encoded)
         self.assertNotIn("also-secret", encoded)
 
     def test_large_codex_history_uses_recent_local_messages(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             codex_home = Path(temp_dir)
             session_dir = codex_home / "sessions" / "2026" / "07" / "15"
@@ -897,7 +1590,7 @@ class BridgeProtocolTests(unittest.TestCase):
                          ["测试任务", "正在处理"])
 
     def test_rollout_supports_response_item_assistant_and_hides_control_messages(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             session_dir = Path(temp_dir) / "sessions" / "2026" / "07" / "15"
             session_dir.mkdir(parents=True)
@@ -934,8 +1627,49 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(detail["messages"][-1]["id"], "item-assistant-1")
         self.assertEqual(detail["status"], "idle")
 
+    def test_rollout_pairs_cross_second_event_with_canonical_reply(self) -> None:
+        thread_id = "01900000-1111-7222-8333-00000000002e"
+        def record(time, kind, payload):
+            return {"timestamp": "2026-09-05T23:43:" + time + "Z",
+                    "type": kind, "payload": payload}
+        def response(item_id, turn):
+            return {"type": "message", "role": "assistant", "id": item_id,
+                    "content": [{"type": "output_text", "text": "同样的回复"}],
+                    "internal_chat_message_metadata_passthrough": {"turn_id": turn}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "sessions" / f"rollout-{thread_id}.jsonl"
+            path.parent.mkdir()
+            records = [record("47.000", "event_msg", {"type": "task_started", "turn_id": "t1"}),
+                       record("48.986", "event_msg", {"type": "agent_message", "message": "同样的回复"})]
+            def save():
+                path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"CODEX_HOME": temp}):
+                save()
+                # The live event can arrive before the canonical item is written.
+                old = read_rollout_thread_detail(thread_id)["messages"][0]["id"]
+                records.append(record("49.012", "response_item", response("msg-first", "t1")))
+                save()
+                detail = read_rollout_thread_detail(thread_id)
+                self.assertEqual(len(detail["messages"]), 1)
+                self.assertEqual(detail["messages"][0]["id"], "msg-first")
+                self.assertEqual(detail["messages"][0]["aliases"], [old])
+                self.assertEqual(read_rollout_thread_detail(thread_id, before_message_id=old)["messages"], [])
+                # A distinct canonical item must not be lost, even in the same turn.
+                records.append(record("49.100", "response_item", response("msg-second", "t1")))
+                records.extend([
+                    record("49.200", "event_msg", {"type": "task_complete", "turn_id": "t1"}),
+                    record("49.300", "event_msg", {"type": "task_started", "turn_id": "t2"}),
+                    record("49.400", "event_msg", {"type": "agent_message", "message": "同样的回复", "turn_id": "t2"}),
+                    record("49.500", "response_item", response("msg-third", "t2"))])
+                save()
+                detail = read_rollout_thread_detail(thread_id)
+                self.assertEqual([m["id"] for m in detail["messages"]],
+                                 ["msg-first", "msg-second", "msg-third"])
+                older = read_rollout_thread_detail(thread_id, before_message_id="msg-third", limit=1)
+                self.assertEqual([m["id"] for m in older["messages"]], ["msg-second"])
+
     def test_thread_detail_uses_latest_desktop_model_effort_and_permissions(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             session_dir = Path(temp_dir) / "sessions" / "2026" / "07" / "15"
             session_dir.mkdir(parents=True)
@@ -970,7 +1704,7 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(detail["permissionMode"], "fullAccess")
 
     def test_codex_history_pages_backward_in_stable_groups_of_fifteen(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             codex_home = Path(temp_dir)
             session_dir = codex_home / "sessions" / "2026" / "07" / "15"
@@ -1004,6 +1738,7 @@ class BridgeProtocolTests(unittest.TestCase):
                 assert older is not None
                 oldest = read_rollout_thread_detail(
                     thread_id, before_message_id=older["messages"][0]["id"])
+                stale = read_rollout_thread_detail(thread_id, before_message_id="native-only-id")
 
         assert oldest is not None
         self.assertEqual([item["text"] for item in latest["messages"]],
@@ -1015,9 +1750,12 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertTrue(latest["hasMoreBefore"])
         self.assertTrue(older["hasMoreBefore"])
         self.assertFalse(oldest["hasMoreBefore"])
+        self.assertEqual(latest["historyCursor"], "rollout:" + latest["messages"][0]["id"])
+        self.assertEqual(older["historyCursor"], "rollout:" + older["messages"][0]["id"])
+        self.assertTrue(stale["historyCursorStale"])
 
     def test_rollout_history_index_only_scans_appended_bytes(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             codex_home = Path(temp_dir)
             session_dir = codex_home / "sessions" / "2026" / "07" / "15"
@@ -1045,8 +1783,10 @@ class BridgeProtocolTests(unittest.TestCase):
             _reset_rollout_history_index_cache()
             with mock.patch.dict(os.environ, environment):
                 first = read_rollout_thread_detail(thread_id)
-                first_index = json.loads(index_path.read_text(encoding="utf-8"))
-                first_entry = first_index["threads"][thread_id]
+                with closing(sqlite3.connect(index_path.with_suffix(".sqlite3"))) as connection:
+                    first_entry = json.loads(connection.execute(
+                        "SELECT entry FROM thread_offsets WHERE thread_id=?", (thread_id,)
+                    ).fetchone()[0])
                 first_offsets = list(first_entry["detailOffsets"])
                 first_size = int(first_entry["sourceSize"])
 
@@ -1063,8 +1803,10 @@ class BridgeProtocolTests(unittest.TestCase):
                     handle.write("\n".join(json.dumps(item, ensure_ascii=False)
                                               for item in appended_records) + "\n")
                 second = read_rollout_thread_detail(thread_id)
-                second_index = json.loads(index_path.read_text(encoding="utf-8"))
-                second_entry = second_index["threads"][thread_id]
+                with closing(sqlite3.connect(index_path.with_suffix(".sqlite3"))) as connection:
+                    second_entry = json.loads(connection.execute(
+                        "SELECT entry FROM thread_offsets WHERE thread_id=?", (thread_id,)
+                    ).fetchone()[0])
 
             _reset_rollout_history_index_cache()
 
@@ -1079,7 +1821,7 @@ class BridgeProtocolTests(unittest.TestCase):
                             for offset in second_offsets[len(first_offsets):]))
 
     def test_persisted_completion_replaces_stale_active_cache(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             codex_home = Path(temp_dir)
             session_dir = codex_home / "sessions" / "2026" / "07" / "15"
@@ -1108,7 +1850,7 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(client.thread_status[thread_id], "idle")
 
     def test_snapshot_reconciles_stale_active_cache_from_rollout(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             session_dir = Path(temp_dir) / "sessions" / "2026" / "07" / "15"
             session_dir.mkdir(parents=True)
@@ -1137,7 +1879,7 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(client.thread_status[thread_id], "idle")
 
     def test_snapshot_resolves_not_loaded_after_bridge_restart(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             session_dir = Path(temp_dir) / "sessions" / "2026" / "07" / "15"
             session_dir.mkdir(parents=True)
@@ -1173,7 +1915,7 @@ class BridgeProtocolTests(unittest.TestCase):
         } for index in range(SNAPSHOT_STATUS_RECONCILE_LIMIT + 5)]
 
         with mock.patch(
-                "pc.codex_client.read_rollout_thread_detail",
+                "pc.codex_client.read_rollout_state",
                 return_value=None) as reader:
             asyncio.run(client._reconcile_snapshot_thread_statuses(threads))
 
@@ -1182,7 +1924,7 @@ class BridgeProtocolTests(unittest.TestCase):
             client.thread_status[threads[-1]["id"]], "idle")
 
     def test_snapshot_does_not_apply_older_completed_rollout_to_new_turn(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             session_dir = Path(temp_dir) / "sessions" / "2026" / "07" / "15"
             session_dir.mkdir(parents=True)
@@ -1209,8 +1951,8 @@ class BridgeProtocolTests(unittest.TestCase):
 
         self.assertEqual(client.thread_status[thread_id], "active")
 
-    def test_persisted_aborted_turn_is_idle(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+    def test_persisted_aborted_turn_is_interrupted(self) -> None:
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             codex_home = Path(temp_dir)
             session_dir = codex_home / "sessions" / "2026" / "07" / "15"
@@ -1232,11 +1974,48 @@ class BridgeProtocolTests(unittest.TestCase):
 
         self.assertIsNotNone(detail)
         assert detail is not None
-        self.assertEqual(detail["status"], "idle")
+        self.assertEqual(detail["status"], "interrupted")
         self.assertEqual(detail["activeTurnId"], "")
 
+    def test_orphan_writer_status_and_startup_grace(self) -> None:
+        thread_id = "01900000-1111-7222-8333-00000000002e"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir) / "sessions"
+            directory.mkdir()
+            path = directory / f"rollout-test-{thread_id}.jsonl"
+            path.write_text(json.dumps({"timestamp": "2026-07-15T01:00:01Z",
+                "type": "event_msg", "payload": {
+                    "type": "task_started", "turn_id": "turn-1"}}) + "\n", encoding="utf-8")
+            for writer, age, expected in [(False, 60, "interrupted"),
+                    (True, 86400, "active"), (None, 86400, "active"), (False, 0, "active")]:
+                with self.subTest(writer=writer, age=age), \
+                        mock.patch.dict(os.environ, {"CODEX_HOME": temp_dir}), \
+                        mock.patch("pc.codex_client.rollout_writer_active", return_value=writer), \
+                        mock.patch("pc.codex_client.time.time", return_value=path.stat().st_mtime + age):
+                    detail = read_rollout_thread_detail(thread_id)
+                    self.assertEqual(detail["status"], expected)
+                    self.assertEqual(bool(detail["activeTurnId"]), expected == "active")
+                    client = CodexAppServerClient()
+                    thread = {"id": thread_id, "status": "active", "updatedAt": 0}
+                    asyncio.run(client._reconcile_snapshot_thread_statuses([thread]))
+                    self.assertEqual(client.thread_status[thread_id], expected)
+
+    def test_latest_native_turn_overrides_stale_in_progress(self) -> None:
+        client = CodexAppServerClient()
+        thread = {"id": "task", "status": "active", "turns": [
+            {"id": "old", "status": "inProgress", "items": []},
+            {"id": "new", "status": "interrupted", "items": []}]}
+        detail = client._normalize_thread_detail(thread)
+        self.assertEqual(detail["status"], "interrupted")
+        self.assertEqual(detail["activeTurnId"], "")
+        thread["turns"].append({"id": "next", "status": "inProgress", "items": []})
+        detail = client._normalize_thread_detail(thread)
+        self.assertEqual(detail["status"], "active")
+        self.assertEqual(detail["activeTurnId"], "next")
+        self.assertEqual(BridgeServer._terminal_poll_event("interrupted", True), "turn/interrupted")
+
     def test_rollout_change_pushes_incremental_start_and_completion(self) -> None:
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         with tempfile.TemporaryDirectory() as temp_dir:
             session_dir = Path(temp_dir) / "sessions" / "2026" / "08" / "07"
             session_dir.mkdir(parents=True)
@@ -1296,11 +2075,56 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(deltas[0]["status"], "active")
         self.assertEqual([item["text"] for item in deltas[1]["messages"]], ["finished"])
         self.assertEqual(deltas[1]["status"], "idle")
+        self.assertEqual(deltas[1]["completedTurnId"], "turn-1")
         self.assertEqual(events, ["turn/started", "turn/completed"])
+
+    def test_first_completion_without_start_in_memory_has_its_own_turn_id(self) -> None:
+        server = BridgeServer.__new__(BridgeServer)
+        server.codex = CodexAppServerClient()
+        server.rollout_states = {}
+        server.pending_desktop_open = set()
+        server._broadcast = mock.AsyncMock()
+        server._schedule_codex_refresh = mock.AsyncMock()
+        server._signal_codex_queue_terminal = mock.Mock()
+        asyncio.run(server._publish_rollout_detail("task", {
+            "id": "task", "status": "idle", "rolloutEvent": "task_complete",
+            "activeTurnId": "", "completedTurnId": "finished", "messages": [], "activities": []}))
+        event = server._broadcast.call_args.args[0]
+        self.assertEqual(event["event"], "turn/completed")
+        self.assertEqual(event["params"]["turnId"], "finished")
+
+    def test_interruption_push_is_not_a_success_notification(self) -> None:
+        server = BridgeServer.__new__(BridgeServer)
+        server.codex = CodexAppServerClient()
+        server.rollout_states = {"task": {"status": "active", "rolloutEvent": "task_started"}}
+        server.pending_desktop_open = set()
+        server._broadcast = mock.AsyncMock()
+        server._schedule_codex_refresh = mock.AsyncMock()
+        server._signal_codex_queue_terminal = mock.Mock()
+        asyncio.run(server._publish_rollout_detail("task", {
+            "id": "task", "status": "interrupted", "rolloutEvent": "turn_aborted",
+            "activeTurnId": "", "messages": [], "activities": []}))
+        messages = [call.args[0] for call in server._broadcast.call_args_list]
+        self.assertEqual(messages[0]["thread"]["status"], "interrupted")
+        self.assertEqual(messages[1]["event"], "turn/interrupted")
+        server._signal_codex_queue_terminal.assert_called_once_with("task", "canceled")
+
+    def test_canceled_queue_signal_is_preserved(self) -> None:
+        async def run() -> None:
+            server = BridgeServer.__new__(BridgeServer)
+            server.codex = CodexAppServerClient()
+            event = asyncio.Event()
+            event.set()
+            server.codex_queue_terminal_events = {"task": event}
+            server.codex_queue_terminal_results = {"task": "canceled"}
+            item = CodexQueueItem("queue", "task", "test", state="running")
+            result = await server._await_codex_queue_terminal(item, {"status": "active"})
+            self.assertEqual(result, "canceled")
+        asyncio.run(run())
 
     def test_rollout_change_retries_a_transient_file_read(self) -> None:
         server = BridgeServer.__new__(BridgeServer)
-        thread_id = "019f5e50-657d-7da2-8661-3700565b2d2e"
+        thread_id = "01900000-1111-7222-8333-00000000002e"
         broadcasts: list[dict[str, object]] = []
 
         class FakeCodex:
@@ -1640,6 +2464,75 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(len(snapshots), 2)
         self.assertEqual({item["id"] for item in snapshots}, {"snapshot-1", "snapshot-2"})
 
+    def test_fresh_list_push_supersedes_both_cached_views(self) -> None:
+        server = BridgeServer.__new__(BridgeServer)
+        server.codex_snapshot_lock = None
+        server.codex_snapshot_cache = {}
+        server.connections = {object()}
+        replies, pushes = [], []
+
+        class FakeCodex:
+            title = "old"
+            calls = 0
+
+            async def snapshot(self, include_archived=False):
+                self.calls += 1
+                rows = [{"id": "A", "title": self.title, "status": "idle"}]
+                if include_archived:
+                    rows.append({"id": "B", "status": "idle", "archived": True})
+                return {"available": True, "threads": rows}
+
+        async def send(_connection, frame):
+            replies.append(frame)
+
+        async def broadcast(frame):
+            if frame["type"] == "codex_snapshot":
+                pushes.append(frame)
+
+        async def exercise():
+            server.codex = FakeCodex()
+            server._send_json = send
+            server._broadcast = broadcast
+            await server._send_codex_snapshot(object(), False, "active-before")
+            await server._send_codex_snapshot(object(), True, "archive-before")
+            server.codex.title = "new"
+            await server._delayed_codex_refresh()
+            reads = server.codex.calls
+            await server._send_codex_snapshot(object(), False, "active-after")
+            self.assertEqual(server.codex.calls, reads, "reuse the list just broadcast")
+            await server._send_codex_snapshot(object(), True, "archive-after")
+
+        asyncio.run(exercise())
+        self.assertEqual([row["threads"][0]["title"] for row in replies], ["old", "old", "new", "new"])
+        self.assertEqual([len(row["threads"]) for row in replies], [1, 2, 1, 2])
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(pushes[0]["listSequence"], replies[2]["listSequence"])
+        self.assertLess(replies[1]["listSequence"], replies[2]["listSequence"])
+        self.assertGreater(replies[3]["listSequence"], replies[2]["listSequence"])
+        self.assertTrue(all(row["syncSession"] == server.sync_session for row in replies + pushes))
+
+    def test_empty_catalog_has_a_version_and_failure_is_not_cached(self) -> None:
+        server = BridgeServer.__new__(BridgeServer)
+        server.codex_snapshot_lock = None
+        server.codex_snapshot_cache = {}
+        server._send_json = mock.AsyncMock()
+        server.codex = mock.Mock(spec=["snapshot"])
+        server.codex.snapshot = mock.AsyncMock(side_effect=[
+            {"available": False, "error": "busy", "threads": []},
+            {"available": True, "threads": []}])
+
+        async def exercise():
+            for i in range(3):
+                await server._send_codex_snapshot(object(), False, str(i))
+
+        asyncio.run(exercise())
+        replies = [call.args[1] for call in server._send_json.await_args_list]
+        self.assertEqual([row["available"] for row in replies], [False, True, True])
+        self.assertEqual(server.codex.snapshot.await_count, 2)
+        self.assertEqual(replies[1]["syncSession"], server.sync_session)
+        self.assertGreater(replies[1]["listSequence"], 0)
+        self.assertEqual(replies[1]["listSequence"], replies[2]["listSequence"])
+
     def test_failed_turn_is_announced_as_failed_phone_event(self) -> None:
         server = BridgeServer.__new__(BridgeServer)
         server.connections = {object()}
@@ -1723,19 +2616,22 @@ class BridgeProtocolTests(unittest.TestCase):
         self.assertEqual(server.codex.thread_status["thread-1"], "active")
         self.assertEqual(server.codex_snapshot_cache, {})
 
-    def test_message_signature_ignores_source_only_timestamp_and_turn_metadata(self) -> None:
+    def test_message_signature_ignores_timestamp_but_preserves_turn_assignment(self) -> None:
         native = {
             "id": "msg-shared", "role": "assistant", "text": "同一条回复",
             "images": [], "timestamp": 20, "turnId": "turn-native",
         }
-        rollout = {
-            "id": "msg-shared", "role": "assistant", "text": "同一条回复",
-            "images": [], "timestamp": 21, "turnId": "rollout-timestamp",
-        }
-
         self.assertEqual(
             BridgeServer._message_signature(native),
-            BridgeServer._message_signature(rollout))
+            BridgeServer._message_signature({**native, "timestamp": 21}))
+        self.assertNotEqual(
+            BridgeServer._message_signature(native),
+            BridgeServer._message_signature({**native, "turnId": ""}))
+        prompt = {**native, "role": "user", "turnState": "active"}
+        self.assertEqual(BridgeServer._message_signature(prompt),
+                         BridgeServer._message_signature({**prompt, "turnState": "completed"}))
+        self.assertNotEqual(BridgeServer._message_signature(prompt),
+                            BridgeServer._message_signature({**prompt, "turnState": "interrupted"}))
 
     def test_remote_approval_is_answered_once(self) -> None:
         client = CodexAppServerClient()
@@ -1948,6 +2844,34 @@ class BridgeProtocolTests(unittest.TestCase):
             self.assertEqual(server.codex_queue_terminal_results["thread-1"], "completed")
             self.assertTrue(server.codex_queue_terminal_events["thread-1"].is_set())
 
+    def test_late_queue_controls_cannot_change_an_existing_task(self) -> None:
+        async def scenario():
+            server = BridgeServer.__new__(BridgeServer)
+            server.event_queue = queue.Queue()
+            server.connections = set()
+            server._retry_codex_queue_item = mock.AsyncMock()
+            server._cancel_codex_queue_item = mock.AsyncMock()
+            for operation in ("codex_queue_cancel", "codex_queue_retry"):
+                for expiry in (999999, 1000000, 1020001, None, "0", False, 0.1):
+                    connection = FakeConnection()
+                    await server._handle_message(connection, json.dumps({
+                        "type": operation, "id": "control", "queueId": "existing", "expiresAt": expiry,
+                    }))
+                    server._retry_codex_queue_item.assert_not_awaited()
+                    server._cancel_codex_queue_item.assert_not_awaited()
+                    reply, = map(json.loads, connection.messages)
+                    self.assertEqual((reply["type"], reply["id"], reply["operation"]), ("error", "control", operation))
+                for expiry in (0, 1010000):
+                    await server._handle_message(FakeConnection(), json.dumps({
+                        "type": operation, "id": "fresh", "queueId": "existing", "expiresAt": expiry,
+                    }))
+                handler = server._cancel_codex_queue_item if operation == "codex_queue_cancel" else server._retry_codex_queue_item
+                self.assertEqual(handler.await_count, 2)
+                handler.reset_mock()
+
+        with mock.patch("time.time", return_value=1000):
+            asyncio.run(scenario())
+
     def test_queue_snapshot_and_cancel_protocol(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             server = BridgeServer.__new__(BridgeServer)
@@ -1973,6 +2897,100 @@ class BridgeProtocolTests(unittest.TestCase):
             self.assertEqual(messages[0]["operation"], "codex_queue_cancel")
             self.assertEqual(messages[1]["type"], "codex_queue_snapshot")
             self.assertEqual(messages[1]["items"][0]["state"], "canceled")
+
+    def test_desktop_queue_restart_requires_explicit_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.json"
+            store = CodexQueueStore(path, lambda value: value, lambda value: value)
+            store.enqueue(CodexQueueItem(
+                queue_id="desktop-1", thread_id="thread-1", text="desktop",
+                delivery_mode="desktop"))
+            store.enqueue(CodexQueueItem(
+                queue_id="background-1", thread_id="thread-2", text="background"))
+            store.enqueue(CodexQueueItem(
+                queue_id="locked-1", thread_id="thread-3", text="locked",
+                delivery_mode="desktop", state="waiting_unlock",
+                error="电脑已锁屏，等待解锁"))
+
+            reloaded = CodexQueueStore(path, lambda value: value, lambda value: value)
+            paused = reloaded.pause_desktop_items_on_startup()
+            self.assertEqual([item.queue_id for item in paused], ["desktop-1"])
+            self.assertEqual(reloaded.get("desktop-1").state, "waiting_user")
+            self.assertEqual(reloaded.get("background-1").state, "queued")
+            self.assertEqual(reloaded.get("locked-1").state, "waiting_unlock")
+            self.assertEqual(reloaded.retry("desktop-1")[1], True)
+            self.assertEqual(reloaded.get("desktop-1").state, "queued")
+
+    def test_failed_desktop_send_pauses_without_reopening_task(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            server = BridgeServer.__new__(BridgeServer)
+            server.codex_queue = CodexQueueStore(
+                Path(directory) / "queue.json", lambda value: value, lambda value: value)
+            item, _ = server.codex_queue.enqueue(CodexQueueItem(
+                queue_id="desktop-1", thread_id="thread-1", text="send",
+                delivery_mode="desktop"))
+            server.connections = set()
+            server.codex = mock.Mock()
+            server.codex.thread_detail = mock.AsyncMock(return_value={"status": "idle"})
+            server._ensure_codex_queue_runtime()
+            server._send_codex_queue_item_to_desktop = mock.AsyncMock(
+                return_value=(False, "SETTING_FAILED|trigger:effort"))
+
+            async def scenario() -> None:
+                with mock.patch("pc.starly_bridge.is_workstation_locked", return_value=False):
+                    worker = asyncio.create_task(server._codex_queue_worker("thread-1"))
+                    async def wait_paused() -> None:
+                        while item.state == "queued":
+                            await asyncio.sleep(0.01)
+                    await asyncio.wait_for(wait_paused(), timeout=3)
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(item.state, "waiting_user")
+                    self.assertEqual(server._send_codex_queue_item_to_desktop.await_count, 1)
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+
+            asyncio.run(scenario())
+
+    def test_paused_desktop_queue_can_be_retried_from_phone(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            server = BridgeServer.__new__(BridgeServer)
+            server.codex_queue = CodexQueueStore(
+                Path(directory) / "queue.json", lambda value: value, lambda value: value)
+            server.codex_queue.enqueue(CodexQueueItem(
+                queue_id="desktop-1", thread_id="thread-1", text="send",
+                delivery_mode="desktop", state="waiting_user"))
+            server.connections = set()
+            server.event_queue = queue.Queue()
+            server._start_codex_queue_worker = mock.Mock()
+            connection = FakeConnection()
+
+            asyncio.run(server._handle_message(connection, json.dumps({
+                "type": "codex_queue_retry", "id": "retry-1", "queueId": "desktop-1",
+            })))
+
+            messages = [json.loads(value) for value in connection.messages]
+            self.assertEqual(messages[0]["operation"], "codex_queue_retry")
+            self.assertEqual(server.codex_queue.get("desktop-1").state, "queued")
+            server._start_codex_queue_worker.assert_called_once_with("thread-1")
+
+    def test_uncertain_desktop_submission_is_not_replayed_after_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            server = BridgeServer.__new__(BridgeServer)
+            server.codex_queue = CodexQueueStore(
+                Path(directory) / "queue.json", lambda value: value, lambda value: value)
+            item, _ = server.codex_queue.enqueue(CodexQueueItem(
+                queue_id="desktop-1", thread_id="thread-1", text="send",
+                delivery_mode="desktop", state="running"))
+            server.connections = set()
+            server.codex = mock.Mock()
+            server.codex.thread_detail = mock.AsyncMock(return_value={
+                "status": "idle", "messages": [],
+            })
+
+            asyncio.run(server._recover_running_codex_queue_item(item))
+
+            self.assertEqual(item.state, "waiting_user")
+            self.assertIn("未确认此前", item.error)
 
 
 if __name__ == "__main__":

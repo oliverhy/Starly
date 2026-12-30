@@ -80,6 +80,8 @@ python -m pc.starly_bridge
 
 - 令牌通过 WebSocket 建连后的第一条消息发送，不进入 URL或反向代理访问日志。
 - Gateway 数据库提供递增序号、确认进度、24 小时密文缓存和断线补发。
+- 重连回放立即排除过期消息。物理清理由后台任务每 10 秒检查一次，按过期索引每批最多删除 8 条；有积压时分批继续，数据库忙时稍后再试。握手、回放和入队都不直接触发清理。
+- 旧库首次升级会在开始监听前补建过期和接收设备索引，所需时间取决于库大小和磁盘速度。请先备份，等服务恢复后再验证：除检查 `/health` 外，还应测量冷启动和后台恢复到收到首批任务的时间，并跨过至少一个分钟边界。
 - `create_pairing.py` 默认只在 Gateway 配置中保存 Token 哈希。
 - 手机和 PC 各自生成 X25519 设备身份，通过共享密钥派生 AES-256-GCM 会话密钥；任务、回复、图片和审批正文进入 Gateway 前已经加密，Gateway 只能看到密文和路由元数据。
 - 每个方向都有持久化计数器、认证元数据和 48 小时离线窗口，重复、篡改或过期密文会被拒绝。
@@ -98,7 +100,7 @@ python -m pc.starly_bridge
 - 手机端可选择、命名和撤销电脑；多台电脑共用一个 Pairing ID 时，每条任务都只会路由到当前选中的电脑，不会广播重复执行。
 
 ```powershell
-$env:STARLY_WORKSPACE_ROOTS = "C:\Users\YIN\DevEcoStudioProjects;C:\work"
+$env:STARLY_WORKSPACE_ROOTS = "$env:USERPROFILE\DevEcoStudioProjects;C:\work"
 python -m pc.starly_bridge
 ```
 

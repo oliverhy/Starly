@@ -1,11 +1,34 @@
 import { describe, it, expect } from '@ohos/hypium';
 import { PairingConfig, parsePairingUri } from '../main/ets/model/PairingConfig';
 import {
-  isCodexTerminalStatus, normalizeCodexDetailStatus, resolveCodexDisplayStatus
+  isCodexTerminalStatus, normalizeCodexDetailStatus, resolveCodexDisplayStatus, parseCodexSnapshot
 } from '../main/ets/model/CodexModels';
 
 export default function localUnitTest() {
   describe('PairingConfig', () => {
+    it('snapshotWarningDoesNotInvalidateTaskList', 0, () => {
+      const snapshot = parseCodexSnapshot({
+        available: true, warning: '订阅用量读取失败',
+        threads: [{ id: 'task-1' }], quota: {}
+      });
+      expect(snapshot.available).assertTrue();
+      expect(snapshot.warning).assertEqual('订阅用量读取失败');
+      expect(snapshot.threads.length).assertEqual(1);
+      expect(snapshot.quota.remainingPercent).assertEqual(-1);
+      expect(snapshot.quota.resetCredits).assertEqual(-1);
+    });
+
+    it('snapshotAcceptsAuthoritativeEmptyListAndZeroQuota', 0, () => {
+      const snapshot = parseCodexSnapshot({
+        available: true, threads: [], quota: { remainingPercent: 0, resetCredits: 0 }
+      });
+      expect(snapshot.available).assertTrue();
+      expect(snapshot.warning).assertEqual('');
+      expect(snapshot.threads.length).assertEqual(0);
+      expect(snapshot.quota.remainingPercent).assertEqual(0);
+      expect(snapshot.quota.resetCredits).assertEqual(0);
+    });
+
     it('acceptsCompleteConfig', 0, () => {
       const config = new PairingConfig();
       config.host = '192.168.1.8';

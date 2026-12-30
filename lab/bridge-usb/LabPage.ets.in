@@ -1,0 +1,73 @@
+  private usbPage: number = 0;
+  private usbStart(): void {
+    this.mainSection = 'codex';
+    this.taskEngine = 'codex';
+    usb.setup(this.getUIContext(), (c: PairingConfig): void => {
+      this.applyConfig(c);
+      remoteInputClient.connect(c).then((ok: boolean): void => { if (!ok) usb.emit('dial-failed'); })
+        .catch((): void => usb.emit('dial-failed'));
+    }, (action: string): void => {
+      if (action === 'open') {
+        usb.opening();
+        this.openRemoteCodexTask(usb.thread);
+      } else if (action === 'older') {
+        this.pauseCodexChatFollowing();
+        this.codexChatScroller.scrollToIndex(0, false, ScrollAlign.START);
+        setTimeout((): void => {
+          const id = this.visibleCodexReadingId();
+          const y = this.codexHistoryAnchorY(id);
+          if (!this.isCodexHistoryAtStart() || !id || y === undefined || !this.codexHistoryHasMore ||
+            this.codexHistoryRestoring || !this.codexHistoryReady) {
+            usb.emit('bad-top',this.codexFirstVisibleSlot,id);
+            return;
+          }
+          this.usbPage++;
+          usb.mark('before', y, id);
+          usb.mark('load',this.usbPage);
+          this.loadOlderCodexMessages();
+          this.usbSettle(id,0);
+        }, 105);
+      } else if (action === 'end') {
+        usb.mark('jump');
+        this.jumpToLatestCodexMessage();
+        setTimeout((): void => usb.emit('end', this.isCodexChatAtLatest() ? 1 : 0), 800);
+      } else if (action === 'verify') {
+        this.usbVerify();
+      } else if (action === 'next') {
+        this.refreshCodex();
+        this.requestSelectedCodexThread(true);
+      } else if (action === 'disconnect') {
+        remoteInputClient.disconnect().then((): void => usb.emit('detached'));
+      }
+    });
+  }
+
+  private usbSettle(id: string, ticks: number): void {
+    setTimeout((): void => {
+      if (this.codexHistoryRestoring || this.codexHistoryLoadingOlder) {
+        if (ticks >= 60) { usb.emit('stalled', this.usbPage); return; }
+        this.usbSettle(id,ticks+1);
+        return;
+      }
+      usb.next((): void => {
+        const y = this.codexHistoryAnchorY(id);
+        usb.mark('after', y ?? -10000, id);
+        usb.mark('settled', this.usbPage);
+        this.usbVerify();
+      });
+    }, 25);
+  }
+
+  private usbVerify(): void {
+    const body = this.selectedCodexMessages.filter(isCodexHistoryTextMessage);
+    const ids = body.map((m: CodexMessage): string => m.id);
+    usb.emit('verify', ids.length, ids.join(','));
+    for (const id of ['unit','burst']) {
+      const rows = this.codexDisplayedRows.filter((r: CodexTimelineRow): boolean =>
+        r.items.some((m: CodexMessage): boolean => m.id === id));
+      const last = rows[0];
+      const text = last?.liveText?.text ?? last?.items[0]?.text ?? '';
+      usb.emit(id,rows.length,text);
+    }
+    usb.emit('viewport', this.isCodexChatAtLatest() ? 1 : 0, this.selectedCodexStatus);
+  }

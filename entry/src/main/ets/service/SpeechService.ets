@@ -14,6 +14,7 @@ class SpeechService {
   private sessionId: string = '';
   private pendingAudio: Uint8Array = new Uint8Array(0);
   private listening: boolean = false;
+  private generation: number = 0;
 
   setListener(listener: SpeechListener | null): void {
     this.listener = listener;
@@ -23,36 +24,44 @@ class SpeechService {
     if (this.listening) {
       return true;
     }
-    await this.release();
+    const generation = ++this.generation;
+    await this.resetSession();
+    if (generation !== this.generation) return false;
     try {
       this.sessionId = `starly_${Date.now()}`;
-      this.engine = await speechRecognizer.createEngine({
+      const engine = await speechRecognizer.createEngine({
         language: 'zh-CN',
         online: 1
       });
+      if (generation !== this.generation) {
+        engine.shutdown();
+        return false;
+      }
+      this.engine = engine;
       const recognitionListener: speechRecognizer.RecognitionListener = {
         onStart: (_sessionId: string, _eventMessage: string): void => {
+          if (generation !== this.generation || !this.listening) return;
           this.listener?.onStateChanged(true, '正在聆听');
         },
         onEvent: (_sessionId: string, _eventCode: number, _eventMessage: string): void => {
         },
         onResult: (_sessionId: string, result: speechRecognizer.SpeechRecognitionResult): void => {
-          if (result.result.length > 0) {
+          if (generation === this.generation && result.result.length > 0) {
             this.listener?.onResult(result.result, result.isFinal || result.isLast);
           }
         },
         onComplete: (_sessionId: string, _eventMessage: string): void => {
-          this.listening = false;
+          if (generation !== this.generation) return;
+          this.release().catch((): void => {});
           this.listener?.onStateChanged(false, '识别完成');
-          this.shutdownEngine();
         },
         onError: (_sessionId: string, errorCode: number, errorMessage: string): void => {
-          this.listening = false;
+          if (generation !== this.generation) return;
+          this.release().catch((): void => {});
           this.listener?.onError(`语音识别失败（${errorCode}）：${errorMessage}`);
-          this.shutdownEngine();
         }
       };
-      this.engine.setListener(recognitionListener);
+      engine.setListener(recognitionListener);
 
       const options: audio.AudioCapturerOptions = {
         streamInfo: {
@@ -66,12 +75,17 @@ class SpeechService {
           capturerFlags: 0
         }
       };
-      this.capturer = await audio.createAudioCapturer(options);
+      const capturer = await audio.createAudioCapturer(options);
+      if (generation !== this.generation) {
+        await capturer.release();
+        return false;
+      }
+      this.capturer = capturer;
       this.pendingAudio = new Uint8Array(0);
-      this.capturer.on('readData', (buffer: ArrayBuffer) => {
-        this.writeAudio(buffer);
+      capturer.on('readData', (buffer: ArrayBuffer) => {
+        if (generation === this.generation) this.writeAudio(buffer);
       });
-      this.engine.startListening({
+      engine.startListening({
         sessionId: this.sessionId,
         audioInfo: {
           audioType: 'pcm',
@@ -80,11 +94,14 @@ class SpeechService {
           sampleBit: 16
         }
       });
-      await this.capturer.start();
+      if (generation !== this.generation) return false;
+      await capturer.start();
+      if (generation !== this.generation) return false;
       this.listening = true;
       this.listener?.onStateChanged(true, '正在聆听');
       return true;
     } catch (error) {
+      if (generation !== this.generation) return false;
       this.listener?.onError(`无法启动语音识别：${JSON.stringify(error)}`);
       await this.release();
       return false;
@@ -96,39 +113,41 @@ class SpeechService {
       return;
     }
     this.listening = false;
+    const generation = this.generation;
     const capturer = this.capturer;
     this.capturer = null;
-    if (capturer !== null) {
-      try {
-        capturer.off('readData');
-        await capturer.stop();
-        await capturer.release();
-      } catch (_error) {
-      }
-    }
+    if (capturer !== null) await this.releaseCapturer(capturer);
+    if (generation !== this.generation) return;
     try {
       this.engine?.finish(this.sessionId);
+      if (generation !== this.generation) return;
       this.listener?.onStateChanged(false, '正在整理识别结果');
     } catch (error) {
+      if (generation !== this.generation) return;
+      this.release().catch((): void => {});
       this.listener?.onError(`结束识别失败：${JSON.stringify(error)}`);
-      this.shutdownEngine();
     }
   }
 
   async release(): Promise<void> {
+    // Invalidate callbacks synchronously, even if audio cleanup is delayed.
+    this.generation++;
+    await this.resetSession();
+  }
+
+  private async resetSession(): Promise<void> {
     this.listening = false;
     const capturer = this.capturer;
     this.capturer = null;
-    if (capturer !== null) {
-      try {
-        capturer.off('readData');
-        await capturer.stop();
-        await capturer.release();
-      } catch (_error) {
-      }
-    }
     this.shutdownEngine();
     this.pendingAudio = new Uint8Array(0);
+    if (capturer !== null) await this.releaseCapturer(capturer);
+  }
+
+  private async releaseCapturer(capturer: audio.AudioCapturer): Promise<void> {
+    try { capturer.off('readData'); } catch (_error) {}
+    try { await capturer.stop(); } catch (_error) {}
+    try { await capturer.release(); } catch (_error) {}
   }
 
   private writeAudio(buffer: ArrayBuffer): void {
@@ -144,6 +163,7 @@ class SpeechService {
       try {
         this.engine.writeAudio(this.sessionId, combined.slice(offset, offset + 1280));
       } catch (error) {
+        this.release().catch((): void => {});
         this.listener?.onError(`音频传输失败：${JSON.stringify(error)}`);
         return;
       }
