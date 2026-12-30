@@ -1717,6 +1717,7 @@ struct Index {
           DeepSeekWorkspace({ wide: this.useTwoPaneCodexLayout(), computerOnline: this.isConnected &&
             (this.activeConnectionTransport !== 'gateway' || this.selectedGatewayDeviceOnline()),
             labMode: this.deepSeekLabActive,
+            composerMaxHeight: this.composerMaxHeight(false),
             onMessageHold: (text: string, event: GestureEvent): void => this.openChatMessageMenu(text, event) })
         } else if (this.useTwoPaneCodexLayout()) {
           this.buildDesktopCodexWorkspace();
@@ -5693,6 +5694,13 @@ struct Index {
     CodexLocalVideo({ uri: this.composerVideoUri, dismiss: (): void => { this.composerVideoVisible = false; } })
   }
 
+  private composerMaxHeight(hasAttachments: boolean): number {
+    // Limit the viewport, never the lines: TextArea must retain a scrollable
+    // text layout even after the keyboard is dismissed or the draft restored.
+    const available = this.layoutViewportHeight - this.keyboardInset - (hasAttachments ? 92 : 0);
+    return Math.max(48, Math.min(224, Math.floor(available * 0.28), available - 280));
+  }
+
   private composerFileSize(size: number): string {
     if (size < 1024) return size + ' B';
     if (size < 1048576) return Math.ceil(size / 1024) + ' KB';
@@ -5837,13 +5845,15 @@ struct Index {
           TextArea({ text: this.codexCommand, placeholder: this.visibleCodexPrediction() ||
             (this.codexNewTaskMode ? '向 Codex 提问…' : '继续向 Codex 提问…') })
             .layoutWeight(1)
-            .constraintSize({ minHeight: 40, maxHeight: 112 })
-            .maxLines(5)
+            .constraintSize({ minHeight: 40,
+              maxHeight: this.composerMaxHeight(this.codexImages.length > 0 || this.codexImagePicking) })
+            .wordBreak(WordBreak.BREAK_WORD)
+            .barState(BarState.Auto)
             .fontSize(15)
             .fontColor('#FF202637')
             .placeholderColor(this.visibleCodexPrediction() ? '#FF969DAA' : '#FF737C8D')
             .backgroundColor(Color.Transparent)
-            .padding({ left: 3, right: 3, top: 3, bottom: 2 })
+            .padding({ left: 3, right: 8, top: 3, bottom: 3 })
             .onChange((value: string) => {
               if (value && this.codexPredictionEnabled) this.clearCodexPrediction();
               this.codexCommand = value;

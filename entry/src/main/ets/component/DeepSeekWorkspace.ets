@@ -19,6 +19,7 @@ export struct DeepSeekWorkspace {
   @Prop wide: boolean = false;
   @Prop computerOnline: boolean = false;
   @Prop labMode: boolean = false;
+  @Prop composerMaxHeight: number = 160;
   onMessageHold: (text: string, event: GestureEvent) => void = (_text: string, _event: GestureEvent): void => {};
   @StorageProp('starlyConnectionDark') dark: boolean = false;
   @State private rows: DeepSeekSession[] = [];
@@ -814,7 +815,10 @@ export struct DeepSeekWorkspace {
           .fontSize(11).fontColor($r('app.color.text_secondary'))
       }
       Row({ space: 8 }) {
-        TextArea({ placeholder: '继续向 DeepSeek 提问…', text: this.draft }).height(65).maxLength(8000).fontSize(14)
+        TextArea({ placeholder: '继续向 DeepSeek 提问…', text: this.draft })
+          .constraintSize({ minHeight: Math.min(65, this.composerMaxHeight), maxHeight: this.composerMaxHeight })
+          .wordBreak(WordBreak.BREAK_WORD).barState(BarState.Auto)
+          .padding({ left: 12, right: 12, top: 8, bottom: 8 }).maxLength(8000).fontSize(14)
           .layoutWeight(1).enabled(!this.pendingId)
           .onChange((value: string): void => { this.draft = value; drafts.set(this.receiptKey(), value); })
         Button('发送').height(38).fontSize(13).backgroundColor('#4659BC').fontColor(Color.White)

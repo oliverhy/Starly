@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const ts = require(path.join(process.env.DEVECO_STUDIO_HOME || 'C:/Program Files/Huawei/DevEco Studio',
   'sdk/default/openharmony/ets/build-tools/ets-loader/bin/ark/build-win/legacy_api8/node_modules/typescript/lib/typescript.js'));
 const page = fs.readFileSync(path.join(__dirname, '../main/ets/pages/Index.ets'), 'utf8');
-const names = ['pendingCodexQueueItems', 'isCodexQueueItemCancelable', 'codexStudioQueueItems',
+const names = ['composerMaxHeight', 'pendingCodexQueueItems', 'isCodexQueueItemCancelable', 'codexStudioQueueItems',
   'codexStudioQueueTitle', 'codexStudioReceiptKey', 'codexStudioQueueHint', 'shouldShowStudioComposerFeedback',
   'setCodexComposerFeedback', 'confirmCodexQueueReceipt','isCodexQueueItemRetryable','isCodexQueueItemRestorable'];
 const methods = names.map(name => {
@@ -57,6 +57,27 @@ h.selectedCodexTaskId='other';
 assert.equal(h.shouldShowStudioComposerFeedback(),false);
 const composer = page.slice(page.indexOf('  buildCodexRemoteComposer()'),page.indexOf('  buildCodexAttachmentMenu()'));
 assert(composer.indexOf('TextArea(') < composer.indexOf('this.buildStudioDeliveryBadge()'));
+// In non-inline ArkUI text areas maxLines clips the document instead of
+// limiting the viewport. Keep both long-draft surfaces scrollable.
+const deep = fs.readFileSync(path.join(__dirname, '../main/ets/component/DeepSeekWorkspace.ets'), 'utf8');
+for (const source of [composer, deep]) {
+  const field = source.slice(source.indexOf('TextArea(')).split('.onChange(')[0];
+  assert.match(field, /constraintSize\([\s\S]*maxHeight: this\.composerMaxHeight/);
+  assert.match(field, /barState\(BarState.Auto\)/);
+  assert.match(field, /wordBreak\(WordBreak.BREAK_WORD\)/);
+  assert.doesNotMatch(field, /\.(?:maxLines|height|textOverflow)\(/);
+}
+Object.assign(h, {layoutViewportHeight: 800, keyboardInset: 0});
+const closed = h.composerMaxHeight(false);
+assert(closed > 112 && closed < 400);
+h.keyboardInset = 320;
+assert(h.composerMaxHeight(false) < closed);
+assert(h.composerMaxHeight(true) < h.composerMaxHeight(false));
+h.layoutViewportHeight = 400;
+assert(h.composerMaxHeight(true) >= 40);
+h.keyboardInset = 0;
+h.layoutViewportHeight = 800;
+assert.equal(h.composerMaxHeight(false), closed);
 for (const token of ['后台创建','原生队列','CDP 桌面','桌面输入','后台发送','模型跟随电脑','权限跟随电脑',
   'sendRemoteCodexComposer()', 'toggleCodexVoiceInput()', 'stopCodexTask()', 'buildCodexAttachmentMenu'])
   assert(composer.includes(token),token);
